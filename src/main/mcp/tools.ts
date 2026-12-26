@@ -24,8 +24,8 @@ export interface McpBackend {
   cancel(worldId: string): boolean
   rewind(worldId: string, targetYear: number, opts?: { rerollToFrontier?: boolean }): Promise<unknown>
   enqueueDivine(worldId: string, text: string): Promise<unknown>
-  updateConfig(worldId: string, patch: Record<string, unknown>): Promise<unknown>
-  getRunStatus(worldId: string): Promise<unknown>
+  updateConfig(worldId: string, patch: Record<string, unknown>): Promise<unknown> | unknown
+  getRunStatus(worldId: string): Promise<unknown> | unknown
   getSnapshot(worldId: string, year: number): Promise<unknown>
   exportChronicle(worldId: string, opts?: ChronicleExportOptions): Promise<string>
   generateChapter(worldId: string, opts: { fromYear: number; toYear: number; style?: string }): Promise<unknown>
@@ -35,7 +35,7 @@ export interface McpBackend {
   startLive(worldId: string, speed?: number): Promise<unknown>
   pauseLive(worldId: string): Promise<unknown>
   setLiveSpeed(worldId: string, speed: number): Promise<unknown>
-  getLiveView(worldId: string): Promise<unknown>
+  getLiveView(worldId: string): Promise<unknown> | unknown
   stopLive(worldId: string): boolean
   getMcpStatus(): Record<string, unknown>
 }

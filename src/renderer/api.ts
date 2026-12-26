@@ -55,6 +55,11 @@ export const api = {
     view: (worldId: string) => unwrap(window.worldweaver.live.view({ worldId })),
     stop: (worldId: string) => unwrap(window.worldweaver.live.stop({ worldId }))
   },
+  mcp: {
+    get: () => unwrap(window.worldweaver.mcp.get()),
+    save: (payload: Record<string, unknown>) => unwrap(window.worldweaver.mcp.save(payload)),
+    regenerateToken: () => unwrap(window.worldweaver.mcp.regenerateToken())
+  },
   onPush: (cb: (event: import('../main/simulation/orchestrator').PushEvent) => void) =>
     window.worldweaver.onPush(cb as (data: unknown) => void)
 }

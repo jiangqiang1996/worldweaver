@@ -8,9 +8,9 @@ import { getWorkspaceRoot, setWorkspaceRoot } from '../storage/locations'
 import { writeTextFileAtomic, readJsonFile } from '../storage/atomic'
 import { getPublicModelSettings, saveModelSettings, getGateway, refreshGateway } from '../agent/model-gateway'
 import { McpHttpServer } from '../mcp/server'
-import { loadMcpSettings, saveMcpSettings, toMcpUiSettings, type McpSettings, type McpUiSettings } from '../mcp/settings'
+import { createMcpBackend } from '../mcp/adapter'
+import { loadMcpSettings, saveMcpSettings, toMcpUiSettings, type McpSettings, type McpUiSettings, type McpStatusPush } from '../mcp/settings'
 import { MCP_TOOLS } from '../mcp/tools'
-import type { McpBackend } from '../mcp/tools'
 
 export type { McpStatusPush }
 
@@ -136,41 +136,14 @@ export class IpcController {
 
   // ==================== 开放 HTTP MCP 服务 ====================
 
-  private mcpBackend(): McpBackend {
-    return {
-      getWorkspaceInfo: () => this.orchestra.getWorkspaceInfo(),
-      getPublicModelSettings,
-      saveModelSettings: (payload) => saveModelSettings(payload as never),
-      testModel: async () => { await refreshGateway(); return getGateway().testConnection() },
-      listWorlds: () => this.orchestra.listWorlds(),
-      loadWorld: (worldId) => this.orchestra.loadWorld(worldId),
-      createWorld: (input) => this.orchestra.createWorld(input),
-      renameWorld: (worldId, name) => this.orchestra.renameWorld(worldId, name),
-      deleteWorld: (worldId) => this.orchestra.deleteWorld(worldId),
-      advance: (worldId, years) => this.orchestra.advance(worldId, years),
-      fastForward: (worldId, targetYear) => this.orchestra.fastForward(worldId, targetYear),
-      pause: (worldId) => { this.orchestra.pause(worldId); return true },
-      cancel: (worldId) => { this.orchestra.cancel(worldId); return true },
-      rewind: (worldId, targetYear, opts) => this.orchestra.rewind(worldId, targetYear, opts),
-      enqueueDivine: (worldId, text) => this.orchestra.enqueueDivine(worldId, text),
-      updateConfig: (worldId, patch) => this.orchestra.updateConfig(worldId, patch as never),
-      getRunStatus: (worldId) => this.orchestra.getRunStatus(worldId),
-      getSnapshot: (worldId, year) => this.orchestra.getSnapshot(worldId, year),
-      exportChronicle: (worldId, opts) => this.orchestra.exportChronicle(worldId, opts),
-      generateChapter: (worldId, opts) => this.orchestra.generateChapter(worldId, opts),
-      parseCharacterTexts: (raws) => this.orchestra.parseCharacterTexts(raws),
-      exportWorld: (worldId) => this.orchestra.exportWorld(worldId),
-      importWorld: (payload) => this.orchestra.importWorld(payload),
-      startLive: (worldId, speed) => this.orchestra.startLive(worldId, speed),
-      pauseLive: (worldId) => this.orchestra.pauseLive(worldId),
-      setLiveSpeed: (worldId, speed) => this.orchestra.setLiveSpeed(worldId, speed),
-      getLiveView: (worldId) => this.orchestra.getLiveView(worldId),
-      stopLive: (worldId) => { void this.orchestra.stopLive(worldId); return true },
+  private mcpBackend() {
+    return createMcpBackend({
+      orchestra: () => this.orchestra,
       getMcpStatus: () => {
         const { token: _token, ...status } = this.getMcpUiSettings()
         return { ...status, tools: MCP_TOOLS.length }
       }
-    }
+    })
   }
 
   private getMcpUiSettings(): McpUiSettings {

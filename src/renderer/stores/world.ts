@@ -61,6 +61,10 @@ export const useWorldStore = defineStore('world', () => {
   }
 
   async function applyPush(event: PushEvent) {
+    if (event.type === 'mcp:status') {
+      mcpSettings.value = mcpSettings.value ? { ...mcpSettings.value, ...event.status } : { ...event.status, token: '', hasToken: false, remoteAccess: false }
+      return
+    }
     if (event.worldId && event.worldId !== currentWorldId.value) return
     if (event.type === 'sim:progress') {
       runStatus.value = {
@@ -84,8 +88,6 @@ export const useWorldStore = defineStore('world', () => {
       if (event.message) say(event.message)
       await loadWorlds()
       if (event.worldId === currentWorldId.value) await refreshBundle(event.worldId)
-    } else if (event.type === 'mcp:status') {
-      mcpSettings.value = mcpSettings.value ? { ...mcpSettings.value, ...event.status } : { ...event.status, token: '', hasToken: false, remoteAccess: false }
     } else if (event.type === 'live:frame') {
       if (event.worldId === currentWorldId.value || !currentWorldId.value) liveFrame.value = event.frame
     } else if (event.type === 'sim:error') {
@@ -211,12 +213,14 @@ export const useWorldStore = defineStore('world', () => {
   async function testModel() { return api.settings.testModel() }
 
   async function saveMcpSettings(patch: Record<string, unknown>) {
-    mcpSettings.value = await api.mcp.save(patch)
-    return mcpSettings.value
+    const res = await api.mcp.save(patch)
+    mcpSettings.value = res
+    return res
   }
   async function regenerateMcpToken() {
-    mcpSettings.value = await api.mcp.regenerateToken()
-    return mcpSettings.value
+    const res = await api.mcp.regenerateToken()
+    mcpSettings.value = res
+    return res
   }
 
   async function startLive(worldId: string, speed?: number) {
