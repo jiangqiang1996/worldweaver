@@ -1,0 +1,60 @@
+// 渲染层 IPC 唯一入口：只调用 preload 暴露的白名单 API，统一解包 IpcResult。
+import type { IpcResult } from '../shared/schema'
+import type { WorldWeaverApi } from '../preload/api'
+
+async function unwrap<T>(promise: Promise<IpcResult<T> | undefined>): Promise<T> {
+  const res = await promise
+  if (!res) throw new Error('主进程无响应')
+  if (!res.ok) throw new Error(res.error)
+  return res.data as T
+}
+
+export const api = {
+  workspace: {
+    get: () => unwrap(window.worldweaver.workspace.get()),
+    pick: async () => {
+      const res = await window.worldweaver.workspace.pick()
+      if (!res) return null
+      if (!res.ok) throw new Error(res.error)
+      return res.data ?? null
+    }
+  },
+  settings: {
+    get: () => unwrap(window.worldweaver.settings.get()),
+    save: (payload: Record<string, unknown>) => unwrap(window.worldweaver.settings.save(payload)),
+    testModel: () => unwrap(window.worldweaver.settings.testModel())
+  },
+  worlds: {
+    list: () => unwrap(window.worldweaver.worlds.list()),
+    create: (payload: Parameters<WorldWeaverApi['worlds']['create']>[0]) => unwrap(window.worldweaver.worlds.create(payload)),
+    get: (worldId: string) => unwrap(window.worldweaver.worlds.get({ worldId })),
+    rename: (worldId: string, name: string) => unwrap(window.worldweaver.worlds.rename({ worldId, name })),
+    delete: (worldId: string) => unwrap(window.worldweaver.worlds.delete({ worldId })),
+    advance: (worldId: string, years = 1) => unwrap(window.worldweaver.worlds.advance({ worldId, years })),
+    step: (worldId: string) => unwrap(window.worldweaver.worlds.step({ worldId })),
+    fastForward: (worldId: string, targetYear: number) => unwrap(window.worldweaver.worlds.fastForward({ worldId, targetYear })),
+    pause: (worldId: string) => unwrap(window.worldweaver.worlds.pause({ worldId })),
+    cancel: (worldId: string) => unwrap(window.worldweaver.worlds.cancel({ worldId })),
+    rewind: (worldId: string, targetYear: number, rerollToFrontier = false) =>
+      unwrap(window.worldweaver.worlds.rewind({ worldId, targetYear, rerollToFrontier })),
+    divine: (worldId: string, text: string) => unwrap(window.worldweaver.worlds.divine({ worldId, text })),
+    config: (worldId: string, config: Record<string, unknown>) => unwrap(window.worldweaver.worlds.config({ worldId, config })),
+    status: (worldId: string) => unwrap(window.worldweaver.worlds.status({ worldId })),
+    snapshot: (worldId: string, year: number) => unwrap(window.worldweaver.worlds.snapshot({ worldId, year })),
+    exportBundle: (worldId: string) => unwrap(window.worldweaver.worlds.exportBundle({ worldId })),
+    importBundle: () => unwrap(window.worldweaver.worlds.importBundle()),
+    chronicle: (worldId: string, options: Record<string, unknown> = {}) => unwrap(window.worldweaver.worlds.chronicle({ worldId, options })),
+    chapter: (worldId: string, fromYear: number, toYear: number, style?: string) =>
+      unwrap(window.worldweaver.worlds.chapter({ worldId, fromYear, toYear, style })),
+    parseCharacters: (texts: string[]) => unwrap(window.worldweaver.worlds.parseCharacters({ texts }))
+  },
+  live: {
+    start: (worldId: string, speed?: number) => unwrap(window.worldweaver.live.start({ worldId, speed })),
+    pause: (worldId: string) => unwrap(window.worldweaver.live.pause({ worldId })),
+    speed: (worldId: string, speed: number) => unwrap(window.worldweaver.live.speed({ worldId, speed })),
+    view: (worldId: string) => unwrap(window.worldweaver.live.view({ worldId })),
+    stop: (worldId: string) => unwrap(window.worldweaver.live.stop({ worldId }))
+  },
+  onPush: (cb: (event: import('../main/simulation/orchestrator').PushEvent) => void) =>
+    window.worldweaver.onPush(cb as (data: unknown) => void)
+}

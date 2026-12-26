@@ -1,0 +1,31 @@
+# WorldWeaver 桌面端打包配置（与 ink-mind 同代 electron-builder v26）
+appId: com.worldweaver.app
+productName: WorldWeaver
+copyright: Copyright © 2026 WorldWeaver
+
+directories:
+  output: dist
+
+files:
+  - out/**/*
+  - package.json
+
+npmRebuild: false
+
+win:
+  target:
+    - nsis
+    - portable
+  artifactName: WorldWeaver-${version}-win-${arch}.${ext}
+
+mac:
+  target:
+    - dmg
+    - zip
+  artifactName: WorldWeaver-${version}-mac-${arch}.${ext}
+
+linux:
+  target:
+    - AppImage
+    - zip
+  artifactName: WorldWeaver-${version}-linux-${arch}.${ext}

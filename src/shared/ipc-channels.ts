@@ -1,0 +1,62 @@
+// 主进程 / 预加载 / 渲染层共用的 IPC 频道表（单一事实来源）。
+// 渲染层只允许调用白名单频道，绝不接触 ipcRenderer 原始对象或 Node。
+export const IPC = {
+  WORKSPACE_GET: 'ww:workspace:get',
+  WORKSPACE_PICK: 'ww:workspace:pick',
+  SETTINGS_GET: 'ww:settings:get',
+  SETTINGS_SAVE: 'ww:settings:save',
+  MODEL_TEST: 'ww:model:test',
+  WORLDS_LIST: 'ww:worlds:list',
+  WORLDS_CREATE: 'ww:worlds:create',
+  WORLDS_GET: 'ww:worlds:get',
+  WORLDS_RENAME: 'ww:worlds:rename',
+  WORLDS_DELETE: 'ww:worlds:delete',
+  WORLDS_ADVANCE: 'ww:worlds:advance',
+  WORLDS_STEP: 'ww:worlds:step',
+  WORLDS_FAST_FORWARD: 'ww:worlds:fast-forward',
+  WORLDS_PAUSE: 'ww:worlds:pause',
+  WORLDS_CANCEL: 'ww:worlds:cancel',
+  WORLDS_REWIND: 'ww:worlds:rewind',
+  WORLDS_DIVINE: 'ww:worlds:divine',
+  WORLDS_CONFIG: 'ww:worlds:config',
+  WORLDS_STATUS: 'ww:worlds:status',
+  WORLDS_SNAPSHOT: 'ww:worlds:snapshot',
+  WORLDS_EXPORT: 'ww:worlds:export',
+  WORLDS_IMPORT: 'ww:worlds:import',
+  WORLDS_CHRONICLE: 'ww:worlds:chronicle',
+  WORLDS_CHAPTER: 'ww:worlds:chapter',
+  WORLDS_PARSE_CHARACTERS: 'ww:worlds:parse-characters',
+  LIVE_START: 'ww:live:start',
+  LIVE_PAUSE: 'ww:live:pause',
+  LIVE_SPEED: 'ww:live:speed',
+  LIVE_VIEW: 'ww:live:view',
+  LIVE_STOP: 'ww:live:stop',
+  MCP_SETTINGS_GET: 'ww:mcp:settings:get',
+  MCP_SETTINGS_SAVE: 'ww:mcp:settings:save',
+  MCP_TOKEN_REGENERATE: 'ww:mcp:token:regenerate',
+  PUSH: 'ww:push'
+} as const
+
+export type IpcChannel = (typeof IPC)[keyof typeof IPC]
+
+/** 渲染层 -> 主进程的请求载荷（统一单对象，便于扩展）。 */
+export interface AdvancePayload {
+  worldId: string
+  years?: number
+}
+export interface FastForwardPayload {
+  worldId: string
+  targetYear: number
+}
+export interface RewindPayload {
+  worldId: string
+  targetYear: number
+  rerollToFrontier?: boolean
+}
+export interface DivinePayload {
+  worldId: string
+  text: string
+}
+export interface WorldIdPayload {
+  worldId: string
+}
