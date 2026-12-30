@@ -150,6 +150,13 @@ function resolveNpmCli() {
 }
 
 async function main() {
+  // 真实模型依赖本机免费模型端点（127.0.0.1:3425/v1）与未提交凭据，GitHub Actions 无法提供；
+  // 车道仅用于本地验收，CI 环境一律 fail-closed 拒绝执行，避免误配后产生伪失败或伪通过。
+  if (process.env.CI || process.env.GITHUB_ACTIONS) {
+    console.error('[real-model-lane] 真实模型测试仅本地执行；CI / GitHub Actions 环境拒绝运行。')
+    process.exitCode = 1
+    return
+  }
   const argv = process.argv.slice(2)
   const checkOnly = argv.includes('--check')
   const passthroughIndex = argv.indexOf('--')

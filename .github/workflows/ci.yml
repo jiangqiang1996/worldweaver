@@ -18,6 +18,7 @@ jobs:
     runs-on: windows-latest
     # vitest 单配置同时收集 tests/unit 与 tests/integration（均为离线用例：
     # 模型对白在测试里以 mock 回调注入，集成测试走离线规则引擎），无需任何密钥或本地模型端点。
+    # 真实模型测试（test:real / test:e2e:real）依赖本机模型端点，仅本地执行，CI 不运行且车道会 fail-closed。
     # 加上类型检查与 electron-vite 构建，30 分钟余量充足。
     timeout-minutes: 30
     steps:

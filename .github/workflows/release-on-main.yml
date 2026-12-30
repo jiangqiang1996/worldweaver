@@ -51,6 +51,7 @@ jobs:
       - name: Typecheck
         run: npm run lint
 
+      # 发布流水线只跑离线单元/集成测试；真实模型车道仅限本地，CI 环境拒绝执行。
       - name: Unit + integration tests
         run: npm test
 

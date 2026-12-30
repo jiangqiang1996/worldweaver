@@ -632,9 +632,9 @@ interface Snapshot {
 - **单元测试（Vitest）**：确定性状态归约、裁定公式、随机源派生、快照/哈希、时间轴回退不变式、神谕解析与校验、可见性/认知过滤、schema 校验；全部用桩模型或脚本化输出。
 - **集成测试**：主进程编排 + 工作空间落盘 + 脚本化模型适配器的完整年度循环；覆盖回退重演、预算熔断、崩溃注入（写入中断/临时文件残留）、非法模型输出。
 - **端到端验收（Playwright + Electron）**：`npm run test:e2e` 在独立 userData/工作空间下运行 21 个真实桌面用例，覆盖首启空态与 IPC 白名单、主题路由、四步向导、工作台推演/回看/回退/神谕/导出、设置与 MCP 启停、世界库管理与实时演化；并深入数据流与业务不变式，验证年度事务与磁盘原子提交、重启恢复、配置不可变约束与预算熔断、回退重演、崩溃残留截断、多世界隔离、非法世界包导入拒绝与合法包恢复。
-- **真实模型验收**：`npm run test:real:check` 校验配置，`npm run test:real` 通过专用车道注入凭据运行 `tests/integration/real-model.spec.ts`，`npm run test:real:mcp` 运行 MCP 真实模型链路；`npm run test:e2e:real:check` / `npm run test:e2e:real` 则在真实 Electron 桌面进程中执行 `tests/e2e/acceptance/` 验收用例（设置页连接、角色解析、模型叙事与 token 账本、模糊神谕归一与回退、实时对白落盘、MCP 跨进程推送）。测试凭据仅存于本地未提交配置 `tests/real-model.env`，不进入仓库；两条真实模型 E2E 车道在冒烟失败或 Playwright JSON 报告零执行时 fail-closed，绝不把 skip 当作通过。
+- **真实模型验收（仅本地）**：`npm run test:real:check` 校验配置，`npm run test:real` 通过专用车道注入凭据运行 `tests/integration/real-model.spec.ts`，`npm run test:real:mcp` 运行 MCP 真实模型链路；`npm run test:e2e:real:check` / `npm run test:e2e:real` 则在真实 Electron 桌面进程中执行 `tests/e2e/acceptance/` 验收用例（设置页连接、角色解析、模型叙事与 token 账本、模糊神谕归一与回退、实时对白落盘、MCP 跨进程推送）。测试凭据仅存于本地未提交配置 `tests/real-model.env`，不进入仓库；两条真实模型车道在 `CI` / `GITHUB_ACTIONS` 环境下直接 fail-closed 拒绝执行，冒烟失败或 Playwright JSON 报告零执行时同样 fail-closed，绝不把 skip 当作通过。
 - **覆盖率**：`npm run test:coverage` 生成 v8 覆盖率报告（当前全量约 86% 语句 / 91% 行）。
-- **CI 门禁**：类型检查 + 单元/集成测试 + 生产构建 + Electron E2E；真实模型验收按需本地执行。
+- **CI 门禁**：GitHub Actions 只运行类型检查 + 离线单元/集成测试 + 生产构建 + Electron E2E，以及三平台无签名打包；真实模型测试无法在 GitHub workflow 中执行，仅按需本地验收。
 
 ---
 

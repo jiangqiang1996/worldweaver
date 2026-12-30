@@ -108,6 +108,12 @@ function resolveNpmCli() {
 }
 
 async function main() {
+  // 真实模型 E2E 依赖本机免费模型端点与本地凭据，仅用于本地验收；CI 环境 fail-closed 拒绝执行。
+  if (process.env.CI || process.env.GITHUB_ACTIONS) {
+    console.error('[real-model-e2e-lane] 真实模型测试仅本地执行；CI / GitHub Actions 环境拒绝运行。')
+    process.exitCode = 1
+    return
+  }
   const checkOnly = process.argv.includes('--check')
   const lane = loadLane()
   if (!lane.ok) {
