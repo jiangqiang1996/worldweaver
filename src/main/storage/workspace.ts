@@ -4,14 +4,15 @@
 //   <workspace>/workspace.json
 //   <workspace>/worlds/<worldId>/{project.json,setting.json,state.json,events.jsonl,divine.jsonl,snapshots/<year>.json}
 // 年度事务以 project.json 的 frontier 推进为唯一提交点；先写事件/快照/状态，最后原子落盘 project.json。
-import { join, basename } from 'node:path'
+import { join } from 'node:path'
+import type { ZodType } from 'zod'
 import { readJsonl, readJsonFile, writeJsonAtomic, writeJsonlAtomic, appendJsonl, ensureDir, deleteDir, deleteFile, listDir, pathExists } from './atomic'
 import { hashState } from '../../shared/hash'
 import {
   ProjectMetaSchema, WorldEventSchema, DivineCommandSchema, SnapshotSchema,
-  WorldStateSchema, WorldSettingSchema, SCHEMA_VERSION,
-  type DivineCommand, type ProjectMeta, type Snapshot, type WorldEvent,
-  type WorldSetting, type WorldState, type WorldStats
+  WorldStateSchema, WorldSettingSchema, CharacterSchema, SCHEMA_VERSION,
+  type CharacterPatch, type DivineCommand, type ProjectMeta, type Snapshot,
+  type WorldEvent, type WorldSetting, type WorldState, type WorldStats
 } from '../../shared/schema'
 import { toProjectMeta } from '../../shared/engine/world'
 import type { WorldProject } from '../../shared/schema'
@@ -52,8 +53,26 @@ export interface CommitYearInput {
   events: WorldEvent[]
   commands: DivineCommand[]
   rngState: string
+  /** 截至该年末的累计事件序号（跨批次）；省略时退回本批次最大序号。 */
+  eventCursor?: number
   tokensUsed: number
   calls: number
+}
+
+/** 截断未来年份统计并重算总量（崩溃恢复与回退共用同一账本规则）。 */
+export function truncateStatsToYear(stats: WorldStats, year: number): WorldStats {
+  const keep = (rec: Record<string, number>) =>
+    Object.fromEntries(Object.entries(rec).filter(([y]) => Number(y) <= year))
+  const tokensByYear = keep(stats.tokensByYear)
+  const callsByYear = keep(stats.callsByYear)
+  const eventsByYear = keep(stats.eventsByYear)
+  return {
+    totalTokens: Object.values(tokensByYear).reduce((sum, n) => sum + n, 0),
+    totalCalls: Object.values(callsByYear).reduce((sum, n) => sum + n, 0),
+    tokensByYear,
+    callsByYear,
+    eventsByYear
+  }
 }
 
 function worldDir(root: string, worldId: string): string {
@@ -139,6 +158,8 @@ export async function listWorlds(root: string): Promise<WorldSummary[]> {
     if (!parsed.success) continue
     const ev = await readEvents(root, id)
     const dv = await readCommands(root, id)
+    const stateRaw = await readJsonFile<unknown>(p.state)
+    const state = WorldStateSchema.safeParse(stateRaw)
     const proj = parsed.data
     summaries.push({
       id: proj.id,
@@ -147,7 +168,7 @@ export async function listWorlds(root: string): Promise<WorldSummary[]> {
       updatedAt: proj.updatedAt,
       frontier: proj.frontier,
       startYear: proj.startYear,
-      characterCount: 0, // 由 loadWorld 加载 state 后可得；列表页不强制读大状态
+      characterCount: state.success ? state.data.characters.length : 0,
       eventCount: ev.events.length,
       divineCount: dv.commands.length,
       seed: proj.config.seed,
@@ -157,8 +178,36 @@ export async function listWorlds(root: string): Promise<WorldSummary[]> {
   return summaries.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
 }
 
+/**
+ * 按世界串行化「读+崩溃修复」与「年度提交/回退/元数据写入」。
+ * main 进程是唯一写者，但 IPC 读取（worlds.get）与 MCP 请求可与年度事务并发；
+ * 若无此锁，loadWorld 会把 commitYear 已追加但尚未提交 project.json 的在途年份日志/快照
+ * 误判为崩溃残留并物理截断，导致重演/快进丢失已提交年份。
+ */
+const worldLocks = new Map<string, Promise<void>>()
+
+function withWorldLock<T>(worldId: string, fn: () => Promise<T>): Promise<T> {
+  const prev = worldLocks.get(worldId) ?? Promise.resolve()
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => { release = resolve })
+  const tail = prev.then(() => gate)
+  worldLocks.set(worldId, tail)
+  return prev.then(async () => {
+    try {
+      return await fn()
+    } finally {
+      release()
+      if (worldLocks.get(worldId) === tail) worldLocks.delete(worldId)
+    }
+  })
+}
+
 /** 创建新世界：写入初始设定/状态/基线与空日志。 */
 export async function createWorld(root: string, project: WorldProject): Promise<void> {
+  return withWorldLock(project.id, () => createWorldUnlocked(root, project))
+}
+
+async function createWorldUnlocked(root: string, project: WorldProject): Promise<void> {
   const p = paths(root, project.id)
   await ensureDir(p.snapshots)
   const meta = toProjectMeta(project)
@@ -190,6 +239,10 @@ export async function createWorld(root: string, project: WorldProject): Promise<
  * 自动恢复到最后一个一致的年度快照，并在 recoveryNote 中说明。
  */
 export async function loadWorld(root: string, worldId: string): Promise<WorldBundle> {
+  return withWorldLock(worldId, () => loadWorldUnlocked(root, worldId))
+}
+
+async function loadWorldUnlocked(root: string, worldId: string): Promise<WorldBundle> {
   const p = paths(root, worldId)
   const project = ProjectMetaSchema.safeParse(await readJsonFile<unknown>(p.project))
   if (!project.success) throw new Error(`世界 ${worldId} 的 project.json 缺失或损坏，无法打开。`)
@@ -199,16 +252,8 @@ export async function loadWorld(root: string, worldId: string): Promise<WorldBun
   const notes: string[] = []
   let ev = await readEvents(root, worldId)
   let dv = await readCommands(root, worldId)
-  if (ev.invalidTail) {
-    notes.push('events.jsonl 尾部存在崩溃残留，已截断到最后一个完整事件。')
-    ev = { events: ev.events.filter((e) => e.year <= project.data.frontier), invalidTail: false }
-    await writeJsonlAtomic(p.events, ev.events)
-  }
-  if (dv.invalidTail) {
-    notes.push('divine.jsonl 尾部存在崩溃残留，已截断到最后一条完整神谕。')
-    dv = { commands: dv.commands.filter((c) => c.year <= project.data.frontier), invalidTail: false }
-    await writeJsonlAtomic(p.divine, dv.commands)
-  }
+  if (ev.invalidTail) notes.push('events.jsonl 尾部存在崩溃残留，已截断到最后一个完整事件。')
+  if (dv.invalidTail) notes.push('divine.jsonl 尾部存在崩溃残留，已截断到最后一条完整神谕。')
 
   let snapshotYears = await listSnapshotYears(root, worldId)
   let frontier = project.data.frontier
@@ -236,26 +281,37 @@ export async function loadWorld(root: string, worldId: string): Promise<WorldBun
     consistent = false
   }
 
-  let events = ev.events.filter((e) => e.year <= frontier)
-  let commands = dv.commands.filter((c) => c.year <= frontier)
-
-  if (!consistent) {
+  // 提交点之后写入的完整 JSON 行同样属于未提交年份，必须物理清除，否则后续推进会重放未来事件
+  const events = ev.events.filter((e) => e.year <= frontier)
+  const commands = dv.commands.filter((c) => c.year <= frontier)
+  const hasFutureLogs =
+    ev.invalidTail || dv.invalidTail ||
+    events.length !== ev.events.length || commands.length !== dv.commands.length
+  if (hasFutureLogs) {
+    notes.push('已清除未提交年份残留的事件与神谕记录。')
     await writeJsonlAtomic(p.events, events)
     await writeJsonlAtomic(p.divine, commands)
+  }
+  const futureSnapshots = snapshotYears.filter((y) => y > frontier)
+  if (futureSnapshots.length) {
+    notes.push('已清除未提交年份的残留快照。')
+    for (const y of futureSnapshots) await deleteFile(join(p.snapshots, `${y}.json`))
+  }
+  snapshotYears = snapshotYears.filter((y) => y <= frontier)
+
+  const stats = truncateStatsToYear(project.data.stats, frontier)
+  if (!consistent) {
     await writeJsonAtomic(p.state, stateParsed.data)
     await writeJsonAtomic(p.project, {
       ...project.data,
       frontier,
+      stats,
       updatedAt: new Date().toISOString()
     })
-    for (const y of snapshotYears) {
-      if (y > frontier) await deleteFile(join(p.snapshots, `${y}.json`))
-    }
-    snapshotYears = snapshotYears.filter((y) => y <= frontier)
   }
 
   return {
-    project: { ...project.data, frontier },
+    project: { ...project.data, frontier, stats },
     setting: setting.data,
     state: stateParsed.data,
     events,
@@ -265,8 +321,15 @@ export async function loadWorld(root: string, worldId: string): Promise<WorldBun
   }
 }
 
-/** 年度事务提交：事件 -> 神谕 -> 快照 -> 状态 -> project.json(提交点)。 */
-export async function commitYear(root: string, worldId: string, input: CommitYearInput): Promise<void> {
+/**
+ * 年度事务提交：事件 -> 神谕 -> 快照 -> 状态 -> project.json(提交点)。
+ * 返回本次实际落盘的 ProjectMeta（含累加后的统计），调用方必须沿用返回值，禁止另行累加统计。
+ */
+export async function commitYear(root: string, worldId: string, input: CommitYearInput): Promise<ProjectMeta> {
+  return withWorldLock(worldId, () => commitYearUnlocked(root, worldId, input))
+}
+
+async function commitYearUnlocked(root: string, worldId: string, input: CommitYearInput): Promise<ProjectMeta> {
   const p = paths(root, worldId)
   const { project, events, commands, rngState, tokensUsed, calls } = input
   // 规范化状态后计算哈希，保证「落盘 JSON -> Zod 解析 -> 再哈希」稳定一致（避免默认值差异触发误恢复）。
@@ -276,7 +339,7 @@ export async function commitYear(root: string, worldId: string, input: CommitYea
 
   const snapshot: Snapshot = {
     year: project.frontier,
-    eventCursor: events.reduce((m, e) => Math.max(m, e.sequence), 0),
+    eventCursor: input.eventCursor ?? events.reduce((m, e) => Math.max(m, e.sequence), 0),
     rngState,
     stateHash: hashState(state),
     state
@@ -284,17 +347,21 @@ export async function commitYear(root: string, worldId: string, input: CommitYea
   await writeJsonAtomic(join(p.snapshots, `${project.frontier}.json`), snapshot)
   await writeJsonAtomic(p.state, state)
 
+  const yearKey = String(project.frontier)
   const stats: WorldStats = {
-    ...project.stats,
     totalTokens: project.stats.totalTokens + tokensUsed,
     totalCalls: project.stats.totalCalls + calls,
     tokensByYear: {
       ...project.stats.tokensByYear,
-      [String(project.frontier)]: (project.stats.tokensByYear[String(project.frontier)] ?? 0) + tokensUsed
+      [yearKey]: (project.stats.tokensByYear[yearKey] ?? 0) + tokensUsed
+    },
+    callsByYear: {
+      ...project.stats.callsByYear,
+      [yearKey]: (project.stats.callsByYear[yearKey] ?? 0) + calls
     },
     eventsByYear: {
       ...project.stats.eventsByYear,
-      [String(project.frontier)]: (project.stats.eventsByYear[String(project.frontier)] ?? 0) + events.length
+      [yearKey]: (project.stats.eventsByYear[yearKey] ?? 0) + events.length
     }
   }
   const next: ProjectMeta = {
@@ -304,10 +371,76 @@ export async function commitYear(root: string, worldId: string, input: CommitYea
     stats
   }
   await writeJsonAtomic(p.project, next)
+  return next
 }
 
-/** 回退：截断未来事件/神谕/快照并恢复目标年状态（project.json 最后原子落盘）。 */
+/**
+ * 编辑在世角色档案（含 Agent 温度）。与前沿快照同步更新，保证 state.json 与前沿 stateHash 一致；
+ * 已故角色一律拒绝编辑，生死与血脉不通过此入口改写。
+ */
+export async function updateCharacter(
+  root: string,
+  worldId: string,
+  characterId: string,
+  patch: CharacterPatch
+): Promise<WorldState> {
+  return withWorldLock(worldId, () => updateCharacterUnlocked(root, worldId, characterId, patch))
+}
+
+async function updateCharacterUnlocked(
+  root: string,
+  worldId: string,
+  characterId: string,
+  patch: CharacterPatch
+): Promise<WorldState> {
+  const p = paths(root, worldId)
+  const project = ProjectMetaSchema.safeParse(await readJsonFile<unknown>(p.project))
+  if (!project.success) throw new Error(`世界 ${worldId} 的 project.json 缺失或损坏，无法编辑角色。`)
+  const snapshot = await readSnapshot(root, worldId, project.data.frontier)
+  const stateParsed = WorldStateSchema.safeParse(await readJsonFile<unknown>(p.state))
+  if (!snapshot || !stateParsed.success || snapshot.stateHash !== hashState(stateParsed.data)) {
+    throw new Error('前沿快照与当前状态不一致，请先重新打开世界完成恢复后再编辑角色。')
+  }
+  const idx = stateParsed.data.characters.findIndex((c) => c.id === characterId)
+  if (idx < 0) throw new Error(`角色 ${characterId} 不存在。`)
+  const current = stateParsed.data.characters[idx]
+  if (!current.state.alive) throw new Error('已故角色不可编辑。')
+
+  const merged = CharacterSchema.parse({
+    ...current,
+    ...(patch.name !== undefined ? { name: patch.name } : {}),
+    ...(patch.definitionRaw !== undefined ? { definitionRaw: patch.definitionRaw } : {}),
+    ...(patch.profile ? { profile: { ...current.profile, ...patch.profile } } : {}),
+    ...(patch.personality !== undefined ? { personality: patch.personality } : {}),
+    ...(patch.goals !== undefined ? { goals: patch.goals } : {}),
+    agent: { ...current.agent, ...(patch.agent ?? {}) },
+    state: { ...current.state, ...(patch.state ?? {}) }
+  })
+
+  const characters = [...stateParsed.data.characters]
+  characters[idx] = merged
+  const next = WorldStateSchema.parse({ ...stateParsed.data, characters })
+  await writeJsonAtomic(join(p.snapshots, `${project.data.frontier}.json`), {
+    ...snapshot,
+    stateHash: hashState(next),
+    state: next
+  })
+  await writeJsonAtomic(p.state, next)
+  await writeJsonAtomic(p.project, { ...project.data, updatedAt: new Date().toISOString() })
+  return next
+}
+
+/** 回退：截断未来事件/神谕/快照与未来统计，并恢复目标年状态（project.json 最后原子落盘）。 */
 export async function persistRewind(root: string, worldId: string, input: {
+  project: ProjectMeta
+  state: WorldState
+  events: WorldEvent[]
+  commands: DivineCommand[]
+}): Promise<void> {
+  return withWorldLock(worldId, () => persistRewindUnlocked(root, worldId, input))
+}
+
+async function persistRewindUnlocked(root: string, worldId: string, input: {
   project: ProjectMeta
   state: WorldState
   events: WorldEvent[]
@@ -320,21 +453,21 @@ export async function persistRewind(root: string, worldId: string, input: {
   for (const y of await listSnapshotYears(root, worldId)) {
     if (y > input.project.frontier) await deleteFile(join(p.snapshots, `${y}.json`))
   }
-  await writeJsonAtomic(p.project, { ...input.project, updatedAt: new Date().toISOString() })
-}
-
-/** 持久化神谕队列（新增/状态变更）；通过原子重写 divine.jsonl 保证无半行。 */
-export async function saveCommands(root: string, worldId: string, commands: DivineCommand[]): Promise<void> {
-  await writeJsonlAtomic(paths(root, worldId).divine, commands)
+  const stats = truncateStatsToYear(input.project.stats, input.project.frontier)
+  await writeJsonAtomic(p.project, { ...input.project, stats, updatedAt: new Date().toISOString() })
 }
 
 /** 更新项目元数据（配置/名称/统计等），不动 state 与日志。 */
 export async function saveProjectMeta(root: string, worldId: string, project: ProjectMeta): Promise<void> {
+  return withWorldLock(worldId, () => saveProjectMetaUnlocked(root, worldId, project))
+}
+
+async function saveProjectMetaUnlocked(root: string, worldId: string, project: ProjectMeta): Promise<void> {
   await writeJsonAtomic(paths(root, worldId).project, { ...project, updatedAt: new Date().toISOString() })
 }
 
 export async function deleteWorld(root: string, worldId: string): Promise<void> {
-  await deleteDir(worldDir(root, worldId))
+  return withWorldLock(worldId, () => deleteDir(worldDir(root, worldId)))
 }
 
 export async function worldExists(root: string, worldId: string): Promise<boolean> {
@@ -358,34 +491,59 @@ export async function exportWorldBundle(root: string, worldId: string): Promise<
   }
 }
 
-/** 导入世界包（仅接受本格式且 schemaVersion 兼容）。 */
+/** 导入世界包（严格校验本格式与版本，任何非法条目直接拒绝，不做静默丢弃）。 */
 export async function importWorldBundle(root: string, payload: unknown): Promise<string> {
+  const idOf = (obj: unknown): string => {
+    if (!obj || typeof obj !== 'object') return '__invalid__'
+    const p = (obj as Record<string, unknown>).project
+    return p && typeof p === 'object' && typeof (p as Record<string, unknown>).id === 'string'
+      ? String((p as Record<string, unknown>).id) : '__invalid__'
+  }
+  return withWorldLock(idOf(payload), () => importWorldBundleUnlocked(root, payload))
+}
+
+async function importWorldBundleUnlocked(root: string, payload: unknown): Promise<string> {
   if (!payload || typeof payload !== 'object') throw new Error('世界包格式无效')
   const obj = payload as Record<string, unknown>
   if (obj.format !== 'worldweaver-bundle') throw new Error('不是 WorldWeaver 世界包')
+  if (obj.schemaVersion !== SCHEMA_VERSION) {
+    throw new Error(`世界包版本不受支持：${String(obj.schemaVersion)}（当前仅支持 ${SCHEMA_VERSION}）`)
+  }
   const project = ProjectMetaSchema.safeParse(obj.project)
   const setting = WorldSettingSchema.safeParse(obj.setting)
   const state = WorldStateSchema.safeParse(obj.state)
   if (!project.success || !setting.success || !state.success) throw new Error('世界包字段校验失败')
   const id = project.data.id
   if (await worldExists(root, id)) throw new Error(`世界 ${id} 已存在，无法覆盖导入`)
-  const events = Array.isArray(obj.events)
-    ? obj.events.map((e) => WorldEventSchema.safeParse(e)).filter((r) => r.success).map((r) => (r as { data: WorldEvent }).data)
-    : []
-  const commands = Array.isArray(obj.commands)
-    ? obj.commands.map((c) => DivineCommandSchema.safeParse(c)).filter((r) => r.success).map((r) => (r as { data: DivineCommand }).data)
-    : []
+  const parseAll = <T>(raw: unknown, label: string, schema: ZodType<T>): T[] => {
+    if (!Array.isArray(raw)) throw new Error(`世界包 ${label} 必须是数组`)
+    return raw.map((item, i) => {
+      const r = schema.safeParse(item)
+      if (!r.success) throw new Error(`世界包 ${label}[${i}] 校验失败`)
+      return r.data
+    })
+  }
+  const events = parseAll<WorldEvent>(obj.events, 'events', WorldEventSchema)
+  const commands = parseAll<DivineCommand>(obj.commands, 'commands', DivineCommandSchema)
+  const snapshots = parseAll<Snapshot>(obj.snapshots, 'snapshots', SnapshotSchema)
+  const frontierSnap = snapshots.find((s) => s.year === project.data.frontier)
+  if (!frontierSnap) {
+    throw new Error(`世界包缺少前沿第 ${project.data.frontier} 年快照，无法导入`)
+  }
+  if (frontierSnap.stateHash !== hashState(state.data)) {
+    throw new Error(`世界包前沿第 ${project.data.frontier} 年快照与当前状态哈希不一致，无法导入`)
+  }
+  const maxSequence = events.reduce((max, e) => Math.max(max, e.sequence), 0)
+  if (frontierSnap.eventCursor > maxSequence) {
+    throw new Error(`世界包前沿快照事件游标超出事件日志最大序号，无法导入`)
+  }
   const p = paths(root, id)
   await ensureDir(p.snapshots)
   await writeJsonAtomic(p.setting, setting.data)
   await writeJsonAtomic(p.state, state.data)
   await writeJsonlAtomic(p.events, events)
   await writeJsonlAtomic(p.divine, commands)
-  const snapshots = Array.isArray(obj.snapshots) ? obj.snapshots : []
-  for (const raw of snapshots) {
-    const s = SnapshotSchema.safeParse(raw)
-    if (s.success) await writeJsonAtomic(join(p.snapshots, `${s.data.year}.json`), s.data)
-  }
+  for (const s of snapshots) await writeJsonAtomic(join(p.snapshots, `${s.year}.json`), s)
   await writeJsonAtomic(p.project, project.data)
   return id
 }
@@ -410,8 +568,4 @@ export async function acquireWorkspaceLock(root: string, pid: number): Promise<{
       if (cur?.pid === pid) await deleteFile(lockFile)
     }
   }
-}
-
-export function worldIdFromDir(dir: string): string {
-  return basename(dir)
 }

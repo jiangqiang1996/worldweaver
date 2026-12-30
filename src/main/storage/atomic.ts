@@ -35,7 +35,9 @@ export async function writeTextFileAtomic(path: string, content: string): Promis
       await new Promise((r) => setTimeout(r, 40 * (attempt + 1)))
     }
   }
-  try { await rm(tmp, { force: true }) } catch { /* ignore */ }
+  try { await rm(tmp, { force: true }) } catch (cleanupErr) {
+    console.warn('[atomic] 临时文件清理失败:', tmp, cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr))
+  }
   throw lastErr instanceof Error ? lastErr : new Error(`原子写入失败: ${path}`)
 }
 
@@ -102,28 +104,26 @@ export async function writeJsonlAtomic(path: string, objects: unknown[]): Promis
 }
 
 export async function pathExists(path: string): Promise<boolean> {
-  try {
-    await readdir(dirname(path))
-  } catch {
-    // 目录都不存在
-  }
-  const raw = await readTextFile(path)
-  return raw !== undefined
+  return (await readTextFile(path)) !== undefined
+}
+
+function isMissing(err: unknown): boolean {
+  return (err as NodeJS.ErrnoException)?.code === 'ENOENT'
 }
 
 export async function deleteFile(path: string): Promise<void> {
   try {
     await rm(path, { force: true })
-  } catch {
-    /* 幂等 */
+  } catch (err) {
+    if (!isMissing(err)) throw err
   }
 }
 
 export async function deleteDir(path: string): Promise<void> {
   try {
     await rm(path, { recursive: true, force: true })
-  } catch {
-    /* 幂等 */
+  } catch (err) {
+    if (!isMissing(err)) throw err
   }
 }
 

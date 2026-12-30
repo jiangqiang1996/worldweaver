@@ -6,6 +6,7 @@ import { WorldEventSchema } from '../schema'
 import type { Rng } from '../rng'
 import { applyOne, cloneState, setChange } from './reducer'
 import { getRegion } from './selectors'
+import { isAcquainted, isKin } from './lineage'
 
 // ---------- 时间与倍率 ----------
 export const MINUTES_PER_HOUR = 60
@@ -168,6 +169,7 @@ export interface DialogueContext {
   b: Character
   affinity: number
   sameFaction: boolean
+  acquainted: boolean
   topic: string
 }
 
@@ -192,8 +194,6 @@ export interface AdvanceLiveResult {
   calls: number
   /** 本轮已走完的年份（实时推进停在下一个年份边界，交由年度事务结算）。 */
   completedYears: number[]
-  /** 因高倍速跳跃而跳过的年份数（用于界面提示聚合）。 */
-  skippedYears: number
 }
 
 const TALK_RADIUS = 30
@@ -345,7 +345,21 @@ export function initLiveState(input: {
 }
 
 function defaultDialogue(ctx: DialogueContext, rng: Rng): string[] {
-  const { a, b, regionName, affinity, sameFaction, topic } = ctx
+  const { a, b, regionName, affinity, sameFaction, acquainted, topic } = ctx
+  if (!acquainted) {
+    const aLine = rng.pick([
+      `这位是${b.name}？在下${a.name}，素昧平生，幸会。`,
+      `${b.name}，看装束似非此地人氏？在下${a.name}，初次相见。`,
+      `在下${a.name}，与${b.name}初次碰面，不知${topic}一事可有所闻？`
+    ])
+    const bLine = rng.pick([
+      `（${b.personality[0] ?? '坦然'}）${a.name}，幸会，我也初来${regionName}。`,
+      `${a.name}，久仰。今日初遇，${topic}倒确实略有耳闻。`,
+      `在下${b.name}，既是有缘相逢，${topic}一事不妨各叙所见。`
+    ])
+    return [aLine, bLine]
+  }
+
   const greeting = affinity > 25
     ? rng.pick([`${b.name}，终于又见着你`, `${b.name}，我正想寻你`, `${b.name}，许久未见，别来无恙`])
     : affinity < -20
@@ -407,11 +421,10 @@ export async function advanceLive(input: AdvanceLiveInput): Promise<AdvanceLiveR
   const batchActivities: LiveActivity[] = []
   let tokensUsed = 0
   let calls = 0
-  let skippedYears = 0
 
   const totalDelta = clamp(input.deltaMinutes, 0, MINUTES_PER_YEAR * 600)
   if (totalDelta <= 0) {
-    return { state, live, events: [], activities: [], tokensUsed: 0, calls: 0, completedYears: [], skippedYears: 0 }
+    return { state, live, events: [], activities: [], tokensUsed: 0, calls: 0, completedYears: [] }
   }
 
   // 自适应分辨率：精细阶段最多 12 子步 / 单步 ≤ 8 世界小时；高倍速下聚合展示。
@@ -419,16 +432,19 @@ export async function advanceLive(input: AdvanceLiveInput): Promise<AdvanceLiveR
   const rawStep = totalDelta / steps
   const startYear = live.startYear
   const completedYears: number[] = []
+  let representativeUsed = false
+  // 活动与事件的时间戳取当前子步的精确世界分钟，而非步首时钟。
+  let currentMinute = live.clock.totalMinutes
 
   const pushActivity = (a: Omit<LiveActivity, 'id' | 'year' | 'dateLabel' | 'worldMinute'>): LiveActivity => {
     live.seq++
-    const clock = dateFromTotalMinutes(startYear, live.clock.totalMinutes)
+    const clock = dateFromTotalMinutes(startYear, currentMinute)
     const act: LiveActivity = {
       ...a,
       id: `act_${live.seq}`,
       year: clock.year,
       dateLabel: clock.dateLabel,
-      worldMinute: Math.round(live.clock.totalMinutes)
+      worldMinute: Math.round(currentMinute)
     }
     live.activities.unshift(act)
     if (live.activities.length > ACTIVITY_LIMIT) live.activities.length = ACTIVITY_LIMIT
@@ -449,14 +465,14 @@ export async function advanceLive(input: AdvanceLiveInput): Promise<AdvanceLiveR
     dateLabel?: string
   }): WorldEvent => {
     live.seq++
-    const clock = dateFromTotalMinutes(startYear, live.clock.totalMinutes)
+    const clock = dateFromTotalMinutes(startYear, currentMinute)
     const ev = WorldEventSchema.parse({
       id: `evt_${live.seq}`,
       worldId,
       year: clock.year,
       sequence: live.seq,
       dateLabel: partial.dateLabel ?? clock.dateLabel,
-      worldMinute: Math.round(live.clock.totalMinutes),
+      worldMinute: Math.round(currentMinute),
       type: partial.type,
       importance: partial.importance ?? 2,
       title: partial.title,
@@ -489,29 +505,27 @@ export async function advanceLive(input: AdvanceLiveInput): Promise<AdvanceLiveR
     ) ?? getRegion(state, chA.locationRegionId)
     const regionName = region?.name ?? '此地'
     const affinity = chA.relations?.[bid]?.affinity ?? 0
+    const acquainted = isAcquainted(chA, chB)
     const topic = topicFor(rng.chance(0.5) ? chA : chB, rng)
     const clock = dateFromTotalMinutes(startYear, minute)
+    const ctx: DialogueContext = {
+      year: clock.year, dateLabel: clock.dateLabel, regionName,
+      a: chA, b: chB, affinity,
+      sameFaction: !!chA.affiliationId && chA.affiliationId === chB.affiliationId,
+      acquainted,
+      topic
+    }
     let lines: string[] | null = null
     if (dialogue) {
       try {
-        lines = await dialogue({
-          year: clock.year, dateLabel: clock.dateLabel, regionName,
-          a: chA, b: chB, affinity,
-          sameFaction: !!chA.affiliationId && chA.affiliationId === chB.affiliationId,
-          topic
-        })
+        lines = await dialogue(ctx)
         calls += 1
         // 约定：模型返回文本数组；token 统计由主进程网关累加
       } catch {
         lines = null
       }
     }
-    if (!lines || !lines.length) lines = defaultDialogue({
-      year: clock.year, dateLabel: clock.dateLabel, regionName,
-      a: chA, b: chB, affinity,
-      sameFaction: !!chA.affiliationId && chA.affiliationId === chB.affiliationId,
-      topic
-    }, rng)
+    if (!lines || !lines.length) lines = defaultDialogue(ctx, rng)
 
     const dialogueLines: DialogueLine[] = lines.map((text, i) => ({
       speakerId: i % 2 === 0 ? aid : bid,
@@ -539,22 +553,31 @@ export async function advanceLive(input: AdvanceLiveInput): Promise<AdvanceLiveR
     a.conversationId = cid; a.targetX = undefined; a.targetY = undefined; a.targetCharacterId = undefined; a.kind = 'dialogue'; a.label = `与${chB.name}交谈`
     b.conversationId = cid; b.targetX = undefined; b.targetY = undefined; b.targetCharacterId = undefined; b.kind = 'dialogue'; b.label = `与${chA.name}交谈`
 
-    const delta = affinity < -20 ? -rng.int(1, 3) : rng.int(2, 6)
+    const delta = affinity < -20 ? -rng.int(1, 3) : acquainted ? rng.int(2, 6) : rng.int(1, 3)
     const effA = clamp((chA.relations?.[bid]?.affinity ?? 0) + delta, -100, 100)
     const effB = clamp((chB.relations?.[aid]?.affinity ?? 0) + delta, -100, 100)
     const narrative = dialogueLines.map((l) => `${l.speakerName}：「${l.text}」`).join('\n')
+    const effects = [
+      setChange(`characters.${aid}.relations.${bid}.affinity`, effA, acquainted ? '交谈' : '初次相识'),
+      setChange(`characters.${bid}.relations.${aid}.affinity`, effB, acquainted ? '交谈' : '初次相识')
+    ]
+    if (!acquainted) {
+      effects.push(
+        setChange(`characters.${aid}.relations.${bid}.met`, true, '初次相识'),
+        setChange(`characters.${bid}.relations.${aid}.met`, true, '初次相识')
+      )
+    }
     makeEvent({
       type: 'dialogue',
       importance: 2,
-      title: `${chA.name}与${chB.name}在${regionName}对话`,
+      title: acquainted
+        ? `${chA.name}与${chB.name}在${regionName}对话`
+        : `${chA.name}与${chB.name}在${regionName}初次相识`,
       summary: dialogueLines[0]?.text ?? '',
       narrative,
       participantIds: [aid, bid],
       regionId: conv.regionId,
-      effects: [
-        setChange(`characters.${aid}.relations.${bid}.affinity`, effA, '交谈'),
-        setChange(`characters.${bid}.relations.${aid}.affinity`, effB, '交谈')
-      ]
+      effects
     })
     for (const line of dialogueLines) {
       pushActivity({
@@ -585,6 +608,7 @@ export async function advanceLive(input: AdvanceLiveInput): Promise<AdvanceLiveR
       break
     }
     const targetMinute = live.clock.totalMinutes + stepMinutes
+    currentMinute = targetMinute
     const actors = Object.values(live.actors)
     const alive = new Set(state.characters.filter((c) => c.state.alive && c.agent.enabled).map((c) => c.id))
 
@@ -625,9 +649,12 @@ export async function advanceLive(input: AdvanceLiveInput): Promise<AdvanceLiveR
         if (others.length && roll < 0.36) {
           // 优先选择关系较近或同势力者
           const weights = others.map((o) => {
+            const other = state.characters.find((c) => c.id === o.id)
+            const acquainted = isAcquainted(ch, other)
             const rel = ch.relations?.[o.id]?.affinity ?? 0
-            const same = ch.affiliationId && state.characters.find((c) => c.id === o.id)?.affiliationId === ch.affiliationId
-            return 1 + Math.max(0, rel) / 30 + (same ? 1.5 : 0)
+            const same = ch.affiliationId && other?.affiliationId === ch.affiliationId
+            // 陌生人极少主动寻访，熟人/血脉/同门才常相往来
+            return (acquainted ? 3 : 0.15) + Math.max(0, rel) / 30 + (same ? 1.5 : 0) + (isKin(ch, other) ? 1 : 0)
           })
           const chosen = rng.weighted(others, weights)
           actor.targetCharacterId = chosen.id
@@ -732,15 +759,45 @@ export async function advanceLive(input: AdvanceLiveInput): Promise<AdvanceLiveR
     }
 
     // 3. 相遇检测：同处一地且无冷却的角色开启对话
+    let startedHere = 0
     for (let i = 0; i < actors.length; i++) {
       const a = actors[i]
       if (!alive.has(a.id) || a.conversationId || targetMinute < a.cooldownUntilMinute) continue
       for (let j = i + 1; j < actors.length; j++) {
         const b = actors[j]
         if (!alive.has(b.id) || b.conversationId || targetMinute < b.cooldownUntilMinute) continue
-        if (dist(a, b) <= TALK_RADIUS && rng.chance(0.8)) {
+        const byA = state.characters.find((c) => c.id === a.id)
+        const byB = state.characters.find((c) => c.id === b.id)
+        const meets = isAcquainted(byA, byB) ? 0.7 : 0.22
+        if (dist(a, b) <= TALK_RADIUS && rng.chance(meets)) {
           await startConversation(a.id, b.id, targetMinute)
+          startedHere++
           break
+        }
+      }
+    }
+    // 高倍速下角色单步位移很大，容易越过彼此；每次推进最多补一次代表性相遇，
+    // 优先补熟人之间的往来，陌生人之间仅偶发结识，避免强行把所有人都拉到一起。
+    if (startedHere === 0 && !representativeUsed && stepMinutes >= 240 && actors.length >= 2) {
+      const free = actors.filter((a) => alive.has(a.id) && !a.conversationId && targetMinute >= a.cooldownUntilMinute)
+      if (free.length >= 2) {
+        const charById = (id: string) => state.characters.find((c) => c.id === id)
+        const knownPairs: Array<[typeof free[number], typeof free[number]]> = []
+        const strangerPairs: Array<[typeof free[number], typeof free[number]]> = []
+        for (let i = 0; i < free.length; i++) {
+          for (let j = i + 1; j < free.length; j++) {
+            const pair: [typeof free[number], typeof free[number]] = [free[i], free[j]]
+            ;(isAcquainted(charById(free[i].id), charById(free[j].id)) ? knownPairs : strangerPairs).push(pair)
+          }
+        }
+        const pool = knownPairs.length ? knownPairs : rng.chance(0.3) ? strangerPairs : []
+        if (pool.length) {
+          const [a, b] = rng.pick(pool)
+          const mid = { x: Math.round((a.x + b.x) / 2), y: Math.round((a.y + b.y) / 2) }
+          a.x = mid.x - 8; a.y = mid.y
+          b.x = mid.x + 8; b.y = mid.y
+          await startConversation(a.id, b.id, targetMinute)
+          representativeUsed = true
         }
       }
     }
@@ -749,10 +806,6 @@ export async function advanceLive(input: AdvanceLiveInput): Promise<AdvanceLiveR
     live.clock = dateFromTotalMinutes(startYear, targetMinute)
     if (hitBoundary) {
       completedYears.push(live.clock.year - 1)
-      const expected = yearStartMinute(startYear, live.clock.year)
-      if (live.clock.totalMinutes > expected) {
-        skippedYears += Math.floor((live.clock.totalMinutes - expected) / MINUTES_PER_YEAR)
-      }
       break
     }
   }
@@ -771,7 +824,7 @@ export async function advanceLive(input: AdvanceLiveInput): Promise<AdvanceLiveR
     })
   }
   live.rngState = rng.getState()
-  return { state, live, events: newEvents, activities: batchActivities, tokensUsed, calls, completedYears, skippedYears }
+  return { state, live, events: newEvents, activities: batchActivities, tokensUsed, calls, completedYears }
 }
 
 /** 构建上帝视角渲染帧（轻量只读 DTO）。 */

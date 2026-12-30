@@ -1,16 +1,14 @@
-// MCP HTTP 服务：无状态 Streamable HTTP（兼容 2024-11-05 HTTP+SSE），零外部依赖。
+// MCP HTTP 服务：无状态 Streamable HTTP（2026-07-28），零外部依赖。
 // 安全边界：默认仅监听回环、Bearer 令牌鉴权、Origin 防 DNS 重绑定、请求体大小限制。
-import { randomBytes } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import {
   JSONRPC_ERRORS,
   MCP_INSTRUCTIONS,
-  MCP_SUPPORTED_VERSIONS,
+  MCP_PROTOCOL_VERSION,
   isJsonRpcNotification,
   isJsonRpcRequest,
   makeDiscoverResult,
   makeError,
-  makeInitializeResult,
   makeSuccess,
   readProtocolVersion,
   serverCapabilities,
@@ -33,21 +31,14 @@ export interface McpServerOptions {
   token?: string
   requireAuth?: boolean
   backend: McpBackend
-  /** 是否启用旧版 2024-11-05 HTTP+SSE 传输（/sse + /messages）。 */
-  legacySse?: boolean
-}
-
-interface SseSession {
-  res: ServerResponse
-  keepalive: ReturnType<typeof setInterval>
 }
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024
-const CORS_ALLOW_HEADERS = 'content-type, authorization, accept, mcp-protocol-version, mcp-session-id, last-event-id, x-worldweaver-token'
+const CORS_ALLOW_HEADERS = 'content-type, authorization, accept, mcp-protocol-version, x-worldweaver-token'
+const MCP_TOOL_NAMES = new Set(getMcpToolDefinitions().map((t) => String(t.name)))
 
 export class McpHttpServer {
   private server: Server | null = null
-  private readonly sseSessions = new Map<string, SseSession>()
   private boundPort = 0
 
   constructor(private readonly opts: McpServerOptions) {}
@@ -62,7 +53,14 @@ export class McpHttpServer {
 
   async start(): Promise<{ host: string; port: number }> {
     if (this.server) return { host: this.opts.host, port: this.port }
-    const server = createServer((req, res) => { void this.onRequest(req, res) })
+    const server = createServer((req, res) => {
+      this.onRequest(req, res).catch((err: unknown) => {
+        console.error('[WorldWeaver MCP] 请求处理失败:', err)
+        const message = err instanceof Error ? err.message : String(err)
+        if (!res.headersSent) this.sendError(res, 500, message)
+        else if (!res.writableEnded) res.end()
+      })
+    })
     await new Promise<void>((resolve, reject) => {
       const onError = (err: Error) => { server.removeListener('listening', onListening); reject(err) }
       const onListening = () => { server.removeListener('error', onError); resolve() }
@@ -77,11 +75,6 @@ export class McpHttpServer {
   }
 
   async stop(): Promise<void> {
-    for (const session of this.sseSessions.values()) {
-      clearInterval(session.keepalive)
-      try { session.res.end() } catch { /* ignore */ }
-    }
-    this.sseSessions.clear()
     const server = this.server
     this.server = null
     if (!server) return
@@ -91,9 +84,9 @@ export class McpHttpServer {
 
   private setCommonHeaders(res: ServerResponse): void {
     res.setHeader('Access-Control-Allow-Origin', '*')
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS')
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
     res.setHeader('Access-Control-Allow-Headers', CORS_ALLOW_HEADERS)
-    res.setHeader('Access-Control-Expose-Headers', 'mcp-session-id, mcp-protocol-version')
+    res.setHeader('Access-Control-Expose-Headers', 'mcp-protocol-version')
     res.setHeader('Cache-Control', 'no-store')
   }
 
@@ -107,20 +100,19 @@ export class McpHttpServer {
     const hostHeader = (req.headers.host ?? '').toLowerCase()
     const hostName = hostHeader.split(':')[0].replace(/^\[|\]$/g, '')
     const loopback = ['127.0.0.1', 'localhost', '::1']
-    // 本机 Web 客户端（如 MCP Inspector）从不同端口访问本机服务属于合法场景。
     if (loopback.includes(originHost) && (loopback.includes(hostName) || hostName === '0.0.0.0' || hostName === '::')) return true
     return !!hostName && originHost.toLowerCase() === hostName.toLowerCase()
   }
 
   private authAllowed(req: IncomingMessage): boolean {
-    if (!this.opts.requireAuth || !this.opts.token) return true
+    if (!this.opts.requireAuth) return true
+    if (!this.opts.token) return false
     const auth = req.headers.authorization ?? ''
     const bearer = /^Bearer\s+(.+)$/i.exec(auth)?.[1] ?? ''
     const fallback = typeof req.headers['x-worldweaver-token'] === 'string'
       ? req.headers['x-worldweaver-token']
       : ''
-    const provided = bearer || fallback
-    return safeEqualToken(provided, this.opts.token)
+    return safeEqualToken(bearer || fallback, this.opts.token)
   }
 
   private sendJson(res: ServerResponse, status: number, body: unknown): void {
@@ -166,34 +158,23 @@ export class McpHttpServer {
         ok: true,
         server: serverInfo(),
         tools: getMcpToolDefinitions().length,
-        protocolVersions: [...MCP_SUPPORTED_VERSIONS]
+        protocolVersion: MCP_PROTOCOL_VERSION
       })
       return
-    }
-
-    if (path === '/sse' && this.opts.legacySse !== false) {
-      if (req.method === 'GET') { this.handleLegacySse(req, res); return }
-      res.writeHead(405, { Allow: 'GET, OPTIONS' }); res.end(); return
-    }
-    if (path === '/messages' && this.opts.legacySse !== false) {
-      if (req.method === 'POST') { await this.handleLegacyMessage(req, res, url.searchParams.get('sessionId')); return }
-      res.writeHead(405, { Allow: 'POST, OPTIONS' }); res.end(); return
     }
 
     if (path !== '/mcp' && path !== '/') {
       this.sendError(res, 404, '未知路径，MCP 端点为 /mcp')
       return
     }
-    // 无状态 Streamable HTTP：不提供 GET SSE 与 DELETE 会话终止。
     if (req.method !== 'POST') {
       res.writeHead(405, { Allow: 'POST, OPTIONS', 'Content-Type': 'application/json; charset=utf-8' })
-      res.end(JSON.stringify(makeError(null, JSONRPC_ERRORS.INVALID_REQUEST, '仅支持 POST；本服务为无状态 MCP，不提供 GET SSE 流')))
+      res.end(JSON.stringify(makeError(null, JSONRPC_ERRORS.INVALID_REQUEST, '仅支持 POST；本服务为无状态 MCP')))
       return
     }
 
     const headerVersion = req.headers['mcp-protocol-version']
-    if (typeof headerVersion === 'string' && headerVersion.trim()
-      && !(MCP_SUPPORTED_VERSIONS as readonly string[]).includes(headerVersion.trim())) {
+    if (typeof headerVersion === 'string' && headerVersion.trim() && headerVersion.trim() !== MCP_PROTOCOL_VERSION) {
       this.sendError(res, 400, `不支持的 MCP-Protocol-Version：${headerVersion}`)
       return
     }
@@ -208,7 +189,7 @@ export class McpHttpServer {
       this.sendJson(res, 200, makeError(null, JSONRPC_ERRORS.PARSE_ERROR, 'JSON 解析失败'))
       return
     }
-    // 2025-06-18 起 MCP Streamable HTTP 不支持 JSON-RPC 批处理。
+    // 无状态 Streamable HTTP 不支持 JSON-RPC 批处理。
     if (Array.isArray(parsed)) {
       this.sendJson(res, 200, makeError(null, JSONRPC_ERRORS.INVALID_REQUEST, '不支持 JSON-RPC 批处理，请逐条发送请求'))
       return
@@ -228,7 +209,6 @@ export class McpHttpServer {
   }
 
   private async dispatchNotification(method: string): Promise<void> {
-    // notifications/initialized 等通知无副作用；日志留出可观测性。
     if (method.startsWith('notifications/')) return
     console.warn(`[WorldWeaver MCP] 忽略未知通知：${method}`)
   }
@@ -245,14 +225,12 @@ export class McpHttpServer {
       if (declared === undefined && (header || (params._meta && typeof params._meta === 'object'
         && 'io.modelcontextprotocol/protocolVersion' in params._meta))) {
         return makeError(id, JSONRPC_ERRORS.UNSUPPORTED_PROTOCOL_VERSION, '不支持的 MCP 协议版本', {
-          supportedVersions: [...MCP_SUPPORTED_VERSIONS]
+          supportedVersions: [MCP_PROTOCOL_VERSION]
         })
       }
       switch (req.method) {
         case 'server/discover':
           return makeSuccess(id, makeDiscoverResult())
-        case 'initialize':
-          return makeSuccess(id, makeInitializeResult(params.protocolVersion))
         case 'ping':
           return makeSuccess(id, {})
         case 'tools/list':
@@ -311,56 +289,4 @@ export class McpHttpServer {
       return makeError(id, JSONRPC_ERRORS.INTERNAL_ERROR, err instanceof Error ? err.message : String(err))
     }
   }
-
-  // ---------- 旧版 2024-11-05 HTTP+SSE 传输（向后兼容） ----------
-
-  private handleLegacySse(req: IncomingMessage, res: ServerResponse): void {
-    const sessionId = randomBytes(16).toString('hex')
-    res.writeHead(200, {
-      'Content-Type': 'text/event-stream; charset=utf-8',
-      'Cache-Control': 'no-cache, no-transform',
-      Connection: 'keep-alive',
-      'X-Accel-Buffering': 'no'
-    })
-    res.write(`event: endpoint\ndata: /messages?sessionId=${sessionId}\n\n`)
-    const keepalive = setInterval(() => {
-      try { res.write(': keepalive\n\n') } catch { /* ignore */ }
-    }, 15_000)
-    this.sseSessions.set(sessionId, { res, keepalive })
-    req.on('close', () => {
-      clearInterval(keepalive)
-      this.sseSessions.delete(sessionId)
-    })
-  }
-
-  private async handleLegacyMessage(req: IncomingMessage, res: ServerResponse, sessionId: string | null): Promise<void> {
-    const session = sessionId ? this.sseSessions.get(sessionId) : undefined
-    if (!session) { this.sendError(res, 404, 'SSE 会话不存在或已过期'); return }
-    let raw: string
-    try { raw = await this.readBody(req) } catch (err) {
-      this.sendError(res, 413, err instanceof Error ? err.message : '请求体过大')
-      return
-    }
-    let parsed: unknown
-    try { parsed = JSON.parse(raw) } catch {
-      this.sendError(res, 400, 'JSON 解析失败')
-      return
-    }
-    if (isJsonRpcNotification(parsed)) {
-      await this.dispatchNotification(parsed.method)
-      res.writeHead(202); res.end(); return
-    }
-    if (!isJsonRpcRequest(parsed)) {
-      this.sendError(res, 400, '无效的 JSON-RPC 2.0 请求')
-      return
-    }
-    const response = await this.dispatch(parsed, req.headers['mcp-protocol-version'])
-    try {
-      session.res.write(`event: message\ndata: ${JSON.stringify(response)}\n\n`)
-    } catch { /* 客户端已断开 */ }
-    res.writeHead(202)
-    res.end()
-  }
 }
-
-const MCP_TOOL_NAMES = new Set(getMcpToolDefinitions().map((t) => String(t.name)))

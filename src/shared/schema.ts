@@ -1,5 +1,5 @@
 // WorldWeaver 领域模型 + IPC DTO + LLM 输出的唯一事实来源（zod）。
-// 对应 README 第 9 节数据模型草案；实现以本文件为准，带 schemaVersion 迁移。
+// 对应 README 第 9 节数据模型草案；实现以本文件为准，零兼容策略：仅接受同 schemaVersion 数据。
 import { z } from 'zod'
 
 // ---------- 基础 ----------
@@ -18,31 +18,21 @@ export const Importance = z.union([
 export const AgentImportance = z.enum(['major', 'normal', 'minor'])
 export const EventType = z.enum([
   'action', 'encounter', 'dialogue', 'conflict', 'breakthrough', 'acquire', 'forge',
-  'destroy', 'faction', 'death', 'worldchange', 'divine', 'summary'
+  'destroy', 'faction', 'birth', 'death', 'worldchange', 'divine', 'summary'
 ])
 export const EventVisibility = z.enum(['public', 'private', 'faction', 'divine'])
 export const EventSource = z.enum(['simulation', 'divine'])
 export const ChangeOp = z.enum(['set', 'add', 'remove', 'inc'])
 export const DivineKind = z.enum([
-  'fact', 'event', 'rule', 'character', 'item', 'faction', 'relation', 'guidance'
+  'fact', 'event', 'rule', 'character', 'item', 'faction', 'relation'
 ])
 export type DivineKind = z.infer<typeof DivineKind>
 export const DivineStatus = z.enum(['pending', 'applied', 'failed', 'reverted'])
 export const EvolutionIntensity = z.enum(['conservative', 'balanced', 'radical'])
 export const RerollBehavior = z.enum(['stay', 'rerollToFrontier'])
-export const ModelTask = z.enum(['actor', 'narrator', 'evolution', 'divine', 'summarizer', 'writer'])
 export const RunState = z.enum(['idle', 'running', 'paused'])
 
-// ---------- 模型引用与配置 ----------
-export const ModelRefSchema = z.object({
-  provider: z.string().default('deepseek'),
-  model: z.string().default('deepseek-chat'),
-  baseURL: z.string().optional(),
-  temperature: z.number().optional(),
-  maxTokens: z.number().optional()
-})
-export type ModelRef = z.infer<typeof ModelRefSchema>
-
+// ---------- 模拟配置 ----------
 export const AutoPauseSchema = z.object({
   majorEvent: z.boolean().default(true),
   characterDeath: z.boolean().default(true),
@@ -61,23 +51,48 @@ export type Budgets = z.infer<typeof BudgetsSchema>
 
 export const SimulationConfigSchema = z.object({
   startYear: Year.default(1),
-  tickUnit: z.enum(['year']).default('year'),
   seed: z.string().default('worldweaver'),
   rerollCount: z.number().int().default(0),
   rerollSalt: z.string().default(''),
   evolutionIntensity: z.union([EvolutionIntensity, z.number()]).default('balanced'),
   budgets: BudgetsSchema.default(() => BudgetsSchema.parse({})),
-  concurrency: z.number().int().min(1).max(16).default(4),
   narrativeStyle: z.string().default('古典仙侠，克制而有画面感'),
-  language: z.string().default('zh-CN'),
   autoPause: AutoPauseSchema.default(() => AutoPauseSchema.parse({})),
   rerollBehavior: RerollBehavior.default('stay'),
   // 上帝视角实时模拟：真实 1 秒对应的世界分钟数（默认 1 小时/秒）
-  liveSpeed: z.number().positive().default(60),
-  models: z.record(z.string(), ModelRefSchema).default({}),
-  activeModelTasks: z.array(z.string()).default([])
+  liveSpeed: z.number().positive().default(60)
 })
 export type SimulationConfig = z.infer<typeof SimulationConfigSchema>
+
+/**
+ * 配置局部更新补丁：Zod v4 的 `.partial()` 对带 `.default()` 的字段仍会注入默认值，
+ * 会使未提及的设置项被静默重置，因此补丁 schema 显式使用纯 optional 字段。
+ */
+export const AutoPausePatchSchema = z.object({
+  majorEvent: z.boolean().optional(),
+  characterDeath: z.boolean().optional(),
+  divine: z.boolean().optional(),
+  budget: z.boolean().optional(),
+  modelFailure: z.boolean().optional()
+}).strict()
+export const BudgetsPatchSchema = z.object({
+  perYearTokens: z.number().int().optional(),
+  totalTokens: z.number().int().optional(),
+  hardStop: z.boolean().optional()
+}).strict()
+export const SimulationConfigPatchSchema = z.object({
+  startYear: Year.optional(),
+  seed: z.string().optional(),
+  rerollCount: z.number().int().optional(),
+  rerollSalt: z.string().optional(),
+  evolutionIntensity: z.union([EvolutionIntensity, z.number()]).optional(),
+  budgets: BudgetsPatchSchema.optional(),
+  narrativeStyle: z.string().optional(),
+  autoPause: AutoPausePatchSchema.optional(),
+  rerollBehavior: RerollBehavior.optional(),
+  liveSpeed: z.number().positive().optional()
+}).strict()
+export type SimulationConfigPatch = z.infer<typeof SimulationConfigPatchSchema>
 
 // ---------- 世界设定（宏观） ----------
 export const RegionSchema = z.object({
@@ -184,14 +199,25 @@ export const AbilitySchema = z.object({
 export const RelationValueSchema = z.object({
   affinity: z.number().default(0),
   trust: z.number().default(0),
-  label: z.string().optional()
+  label: z.string().optional(),
+  /** 是否已实际相识；缺省时按旧存档中存在关系记录视为已相识。 */
+  met: z.boolean().optional()
 })
+export type RelationValue = z.infer<typeof RelationValueSchema>
 export const CharacterStateSchema = z.object({
   alive: z.boolean().default(true),
   injury: z.string().optional(),
   lifespanYears: z.number().optional(),
   powerLevel: z.number().optional(),
+  deathYear: Year.optional(),
+  deathCause: z.string().optional(),
   tags: z.array(z.string()).default([])
+})
+/** 血脉谱系：仅记录可考的亲子关系，后代是否卷入故事由引擎随机与相识关系决定。 */
+export const LineageSchema = z.object({
+  parentIds: z.array(ID).default([]),
+  childIds: z.array(ID).default([]),
+  generation: z.number().int().min(1).default(1)
 })
 export const MemorySchema = z.object({
   knownEventIds: z.array(ID).default([]),
@@ -200,7 +226,9 @@ export const MemorySchema = z.object({
 })
 export const AgentMetaSchema = z.object({
   enabled: z.boolean().default(true),
-  importance: AgentImportance.default('normal')
+  importance: AgentImportance.default('normal'),
+  /** 单个角色 Agent 的生成温度（0–2）；缺省时继承全局模型设置温度。 */
+  temperature: z.number().min(0).max(2).optional()
 })
 export const CharacterProfileSchema = z.object({
   gender: z.string().optional(),
@@ -225,6 +253,7 @@ export const CharacterSchema = z.object({
   state: CharacterStateSchema.default(() => CharacterStateSchema.parse({})),
   memory: MemorySchema.default(() => MemorySchema.parse({})),
   agent: AgentMetaSchema.default(() => AgentMetaSchema.parse({})),
+  lineage: LineageSchema.default(() => LineageSchema.parse({})),
   // 实时模拟的连续位置与当前活动（随年度快照一起保存，回退时自动恢复）
   position: z.object({ x: z.number(), y: z.number() }).optional(),
   activity: z.object({
@@ -235,6 +264,30 @@ export const CharacterSchema = z.object({
   }).optional()
 })
 export type Character = z.infer<typeof CharacterSchema>
+
+/** 角色档案局部编辑补丁：仅允许编辑用户可配置项，禁止直接篡改生死、血脉与内存。 */
+export const CharacterPatchSchema = z.object({
+  name: z.string().min(1).optional(),
+  definitionRaw: z.string().optional(),
+  profile: z.object({
+    gender: z.string().optional(),
+    age: z.number().optional(),
+    appearance: z.string().optional(),
+    identity: z.string().optional(),
+    background: z.string().optional()
+  }).strict().optional(),
+  personality: z.array(z.string()).optional(),
+  goals: z.array(GoalSchema).optional(),
+  agent: z.object({
+    enabled: z.boolean().optional(),
+    importance: AgentImportance.optional(),
+    temperature: z.number().min(0).max(2).optional()
+  }).strict().optional(),
+  state: z.object({
+    lifespanYears: z.number().positive().optional()
+  }).strict().optional()
+}).strict()
+export type CharacterPatch = z.infer<typeof CharacterPatchSchema>
 
 // ---------- 运行时世界状态 ----------
 export const WorldStateSchema = z.object({
@@ -320,6 +373,7 @@ export const WorldStatsSchema = z.object({
   totalTokens: z.number().int().default(0),
   totalCalls: z.number().int().default(0),
   tokensByYear: z.record(z.string(), z.number()).default({}),
+  callsByYear: z.record(z.string(), z.number()).default({}),
   eventsByYear: z.record(z.string(), z.number()).default({})
 })
 export type WorldStats = z.infer<typeof WorldStatsSchema>
@@ -373,42 +427,7 @@ export const NarratorResultSchema = z.object({
 })
 export type NarratorResult = z.infer<typeof NarratorResultSchema>
 
-export const EvolutionProposalSchema = z.object({
-  kind: z.string().default('worldchange'),
-  title: z.string().default(''),
-  summary: z.string().default(''),
-  narrative: z.string().default(''),
-  causeEventIds: z.array(ID).default([]),
-  changes: z.array(StateChangeSchema).default([])
-})
-export type EvolutionProposal = z.infer<typeof EvolutionProposalSchema>
-
-export const DivineParseResultSchema = z.object({
-  kind: DivineKind.default('fact'),
-  hard: z.boolean().default(true),
-  targetIds: z.array(ID).default([]),
-  scope: z.string().optional(),
-  duration: z.string().optional(),
-  interpretation: z.string().default(''),
-  action: z.string().optional(),
-  changes: z.array(StateChangeSchema).default([]),
-  eventTitle: z.string().optional(),
-  eventNarrative: z.string().optional(),
-  confidence: z.number().optional()
-})
-export type DivineParseResult = z.infer<typeof DivineParseResultSchema>
-
 // ---------- IPC 通用信封 ----------
 export const IpcOkSchema = z.object({ ok: z.literal(true), data: z.unknown().optional() })
 export const IpcErrSchema = z.object({ ok: z.literal(false), error: z.string() })
 export type IpcResult<T = unknown> = { ok: true; data?: T } | { ok: false; error: string }
-
-// 便捷：解析或抛错（主进程/存储边界使用）
-export function parseOrThrow<T>(schema: z.ZodType<T>, input: unknown, label: string): T {
-  const result = schema.safeParse(input)
-  if (!result.success) {
-    const msg = result.error.issues.map((i) => `${i.path.join('.') || '<root>'}: ${i.message}`).join('; ')
-    throw new Error(`${label} 校验失败: ${msg}`)
-  }
-  return result.data
-}

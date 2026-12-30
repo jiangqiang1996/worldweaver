@@ -9,6 +9,9 @@ directories:
 files:
   - out/**/*
   - package.json
+  # 运行时不需要源码映射与类型声明，剔除后安装包体积减少约 30MB
+  - "!**/*.map"
+  - "!**/*.d.ts"
 
 npmRebuild: false
 
@@ -29,3 +32,12 @@ linux:
     - AppImage
     - zip
   artifactName: WorldWeaver-${version}-linux-${arch}.${ext}
+
+# Windows 安装版(nsis)与便携版(portable)产物扩展名都是 .exe，若共用 win.artifactName
+# 会同名覆盖、导致 Release 缺一个产物；这里分别命名（与 ink-mind 同口径）。
+# 其余 nsis/portable 行为沿用 electron-builder 默认值，不在此改变安装器交互。
+nsis:
+  artifactName: WorldWeaver-Setup-${version}-${arch}.${ext}
+
+portable:
+  artifactName: WorldWeaver-Portable-${version}-${arch}.${ext}

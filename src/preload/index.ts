@@ -29,13 +29,13 @@ const api = {
     rename: invoke(IPC.WORLDS_RENAME),
     delete: invoke(IPC.WORLDS_DELETE),
     advance: invoke(IPC.WORLDS_ADVANCE),
-    step: invoke(IPC.WORLDS_STEP),
     fastForward: invoke(IPC.WORLDS_FAST_FORWARD),
     pause: invoke(IPC.WORLDS_PAUSE),
     cancel: invoke(IPC.WORLDS_CANCEL),
     rewind: invoke(IPC.WORLDS_REWIND),
     divine: invoke(IPC.WORLDS_DIVINE),
     config: invoke(IPC.WORLDS_CONFIG),
+    characterUpdate: invoke(IPC.WORLDS_CHARACTER_UPDATE),
     status: invoke(IPC.WORLDS_STATUS),
     snapshot: invoke(IPC.WORLDS_SNAPSHOT),
     exportBundle: invoke(IPC.WORLDS_EXPORT),
@@ -48,13 +48,15 @@ const api = {
     start: invoke(IPC.LIVE_START),
     pause: invoke(IPC.LIVE_PAUSE),
     speed: invoke(IPC.LIVE_SPEED),
-    view: invoke(IPC.LIVE_VIEW),
-    stop: invoke(IPC.LIVE_STOP)
+    view: invoke(IPC.LIVE_VIEW)
   },
   mcp: {
     get: invoke(IPC.MCP_SETTINGS_GET),
     save: invoke(IPC.MCP_SETTINGS_SAVE),
     regenerateToken: invoke(IPC.MCP_TOKEN_REGENERATE)
+  },
+  titlebar: {
+    setOverlay: invoke(IPC.TITLEBAR_SET_OVERLAY)
   },
   onPush: subscribe(IPC.PUSH)
 }

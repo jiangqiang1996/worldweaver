@@ -1,6 +1,6 @@
 // 可注入、可序列化、可派生的确定性随机源。
 // 纯逻辑：不调用 Math.random / Date.now，所有随机性都来自种子；回退重演通过
-// (masterSeed, worldId, year, rerollCount, salt) 派生新流，历史年份不重新派生。
+// (masterSeed, year, rerollCount, salt) 派生新流，历史年份不重新派生。
 
 import { cyrb53, hashSeed } from './hash'
 
@@ -72,26 +72,19 @@ export class Rng {
  */
 export function deriveYearSeed(
   masterSeed: string,
-  worldId: string,
   year: number,
   rerollCount: number,
   salt = ''
 ): string {
-  return hashSeed(masterSeed, 'worldweaver', worldId, `y:${year}`, `rc:${rerollCount}`, `salt:${salt}`)
+  // 世界 ID 是随机生成的，不能参与演化随机流，否则相同设定与种子的世界无法复现同一历史。
+  return hashSeed(masterSeed, 'worldweaver', `y:${year}`, `rc:${rerollCount}`, `salt:${salt}`)
 }
 
 export function deriveYearRng(
   masterSeed: string,
-  worldId: string,
   year: number,
   rerollCount: number,
   salt = ''
 ): Rng {
-  return new Rng(deriveYearSeed(masterSeed, worldId, year, rerollCount, salt))
-}
-
-/** 从一个 rngState 字符串恢复 Rng（快照回放）。 */
-export function rngFromState(rngState: string): Rng {
-  const n = Number(rngState)
-  return new Rng(Number.isFinite(n) ? n : rngState)
+  return new Rng(deriveYearSeed(masterSeed, year, rerollCount, salt))
 }

@@ -17,19 +17,12 @@ import {
   powerScore, realmName, realmRank, relationsList
 } from './selectors'
 import { executeDivine, type DivineExecution } from './divine'
+import { effectiveLifespan, isAcquainted, isKin, planBirth } from './lineage'
 
 export interface PendingDivine {
   commandId: string
   rawText: string
-}
-
-export interface Guidance {
-  id: string
-  text: string
-  targetCharacterIds: string[]
-  weight: number
-  expiresYear?: number
-  commandId: string
+  createdAt: string
 }
 
 export interface NarrateRequest {
@@ -60,6 +53,8 @@ export interface ActionContext {
     inventory: string[]
     relations: Array<{ id: string; name: string; affinity: number; label?: string }>
     knownEvents: string[]
+    /** 角色 Agent 的独立温度；未配置则继承全局模型温度。 */
+    temperature?: number
   }>
 }
 
@@ -91,7 +86,6 @@ export interface SimYearInput {
   rng: Rng
   idGen?: IdGenerator
   divine?: PendingDivine[]
-  guidance?: Guidance[]
   model?: ModelPort
   /** 实时模式跨年结算：跳过年度移动与碰撞（已由实时层在年内完成），仅结算年龄/突破/演化/神谕等。 */
   skipActionAndCollision?: boolean
@@ -107,6 +101,7 @@ export interface SimYearResult {
   failedDivine: Array<{ commandId: string; error: string }>
   tokensUsed: number
   calls: number
+  modelFailures: number
   autoPauseReasons: string[]
   eventCursor: number
   rngState: string
@@ -146,6 +141,7 @@ export async function simulateYear(input: SimYearInput): Promise<SimYearResult> 
   const autoPauseReasons: string[] = []
   let tokensUsed = 0
   let calls = 0
+  let modelFailures = 0
 
   const idGen: IdGenerator =
     input.idGen ??
@@ -260,9 +256,12 @@ export async function simulateYear(input: SimYearInput): Promise<SimYearResult> 
             }
             exec = retry
           }
+        } else {
+          modelFailures += 1
         }
       } catch {
         // 模型不可用：保留规则解析结果与明确错误，不静默吞掉神谕
+        modelFailures += 1
       }
     }
     divineResults.push(exec)
@@ -290,7 +289,7 @@ export async function simulateYear(input: SimYearInput): Promise<SimYearResult> 
         : ch.profile.birthYear
           ? year - ch.profile.birthYear
           : undefined
-    const lifespan = ch.state.lifespanYears
+    const lifespan = effectiveLifespan(ch, draft)
     if (age !== undefined && lifespan && age >= lifespan) {
       commit({
         type: 'death',
@@ -302,8 +301,47 @@ export async function simulateYear(input: SimYearInput): Promise<SimYearResult> 
         causeEventIds: findCause([ch.id]),
         effects: [
           setChange(`characters.${ch.id}.state.alive`, false, '寿元耗尽'),
+          setChange(`characters.${ch.id}.state.deathYear`, year, '寿元耗尽'),
+          setChange(`characters.${ch.id}.state.deathCause`, '寿元耗尽', '寿元耗尽'),
           setChange(`characters.${ch.id}.state.injury`, '寿元耗尽而终', '死亡')
         ],
+        visibility: 'public'
+      })
+    } else if (age !== undefined && lifespan && age >= lifespan * 0.8 && rng.chance(0.04)) {
+      commit({
+        type: 'death',
+        importance: 3,
+        title: `${ch.name}染疾而终`,
+        summary: `${ch.name}年约${age}岁，积劳成疾，未能熬过这一年。`,
+        narrative: `入秋之后，${ch.name}身子渐衰，药石罔效，终在第 ${year} 年病榻上合了眼。`,
+        participantIds: [ch.id],
+        causeEventIds: findCause([ch.id]),
+        effects: [
+          setChange(`characters.${ch.id}.state.alive`, false, '病故'),
+          setChange(`characters.${ch.id}.state.deathYear`, year, '病故'),
+          setChange(`characters.${ch.id}.state.deathCause`, '病故', '病故'),
+          setChange(`characters.${ch.id}.state.injury`, '病故', '死亡')
+        ],
+        visibility: 'public'
+      })
+    }
+  }
+
+  // ---- 2.5 血脉延续：相识且有情分的角色可能诞下后代，也可能终无子嗣 ----
+  if (!input.skipActionAndCollision) {
+    const birth = planBirth({ state: draft, year, rng, idGen, evolutionIntensity: config.evolutionIntensity })
+    if (birth) {
+      commit({
+        type: 'birth',
+        importance: 3,
+        title: birth.title,
+        summary: birth.summary,
+        narrative: birth.narrative,
+        participantIds: [birth.child.id, ...birth.parents.map((p) => p.id)],
+        regionId: birth.child.locationRegionId,
+        factionIds: [birth.child.affiliationId].filter(Boolean) as string[],
+        causeEventIds: findCause(birth.parents.map((p) => p.id)),
+        effects: birth.effects,
         visibility: 'public'
       })
     }
@@ -314,6 +352,7 @@ export async function simulateYear(input: SimYearInput): Promise<SimYearResult> 
     ? []
     : draft.characters.filter((c) => c.state.alive && c.agent.enabled)
   const proposalByChar = new Map<string, ActorProposal>()
+  const encounterBias = new Map<string, { targetId: string; hostile: boolean }>()
   let boostForge = false
 
   if (aliveChars.length && model?.decideActions) {
@@ -350,30 +389,36 @@ export async function simulateYear(input: SimYearInput): Promise<SimYearResult> 
           })),
           knownEvents: ch.memory.knownEventIds.slice(-6)
             .map((eid) => publicEvents.get(eid)?.title)
-            .filter((t): t is string => !!t)
+            .filter((t): t is string => !!t),
+          temperature: ch.agent.temperature
         }))
       }
       try {
         const out = await model.decideActions(actionCtx)
         calls += 1
-        if (out?.tokens) tokensUsed += out.tokens
-        for (const p of out?.proposals ?? []) {
-          if (!focus.some((c) => c.id === p.characterId)) continue
-          const ch = getCharacter(draft, p.characterId)
-          if (p.action === 'move' && p.targetRegionId) {
-            const cur = ch ? getRegion(draft, ch.locationRegionId) : undefined
-            const dest = getRegion(draft, p.targetRegionId)
-            // 禁止瞬移与进入废墟；最多沿相邻关系移动一跳
-            if (!cur || !dest || !cur.adjacency.includes(dest.id) || dest.status === 'ruined') continue
+        if (out) {
+          if (out.tokens) tokensUsed += out.tokens
+          for (const p of out.proposals) {
+            if (!focus.some((c) => c.id === p.characterId)) continue
+            const ch = getCharacter(draft, p.characterId)
+            if (p.action === 'move' && p.targetRegionId) {
+              const cur = ch ? getRegion(draft, ch.locationRegionId) : undefined
+              const dest = getRegion(draft, p.targetRegionId)
+              // 禁止瞬移与进入废墟；最多沿相邻关系移动一跳
+              if (!cur || !dest || !cur.adjacency.includes(dest.id) || dest.status === 'ruined') continue
+            }
+            if ((p.action === 'social' || p.action === 'attack') && p.targetCharacterId) {
+              if (!getCharacter(draft, p.targetCharacterId)?.state.alive) continue
+            }
+            proposalByChar.set(p.characterId, p)
+            if (p.action === 'forge') boostForge = true
           }
-          if ((p.action === 'social' || p.action === 'attack') && p.targetCharacterId) {
-            if (!getCharacter(draft, p.targetCharacterId)?.state.alive) continue
-          }
-          proposalByChar.set(p.characterId, p)
-          if (p.action === 'forge') boostForge = true
+        } else {
+          modelFailures += 1
         }
       } catch {
-        // 模型不可用：保留规则策略，不中断年度事务
+        // 模型不可用：保留规则策略并计入连续失败信号，不中断年度事务
+        modelFailures += 1
       }
     }
   }
@@ -391,12 +436,15 @@ export async function simulateYear(input: SimYearInput): Promise<SimYearResult> 
       continue
     }
 
-    // 模型意图：移动须经邻接校验；社交/冲突只影响本年碰撞偏好，不直接改状态
+    // 模型意图：移动须经邻接校验；社交/冲突写入本年碰撞偏好并留下私有意图记录
     if (proposal?.action === 'move' && proposal.targetRegionId) {
       mut(setChange(`characters.${ch.id}.locationRegionId`, proposal.targetRegionId, '自主择路'))
       continue
     }
     if (proposal?.action === 'social' || proposal?.action === 'attack') {
+      if (proposal.targetCharacterId && getCharacter(draft, proposal.targetCharacterId)?.state.alive) {
+        encounterBias.set(ch.id, { targetId: proposal.targetCharacterId, hostile: proposal.action === 'attack' })
+      }
       if (proposal.text) {
         commit({
           type: 'action',
@@ -465,13 +513,49 @@ export async function simulateYear(input: SimYearInput): Promise<SimYearResult> 
 
   for (const [regionId, group] of groups) {
     if (input.skipActionAndCollision || group.length < 2) continue
-    if (!rng.chance(0.75)) continue
 
-    const a = rng.pick(group)
-    let b = rng.pick(group)
-    let guard = 0
-    while (b.id === a.id && guard++ < 6) b = rng.pick(group)
-    if (b.id === a.id) continue
+    // 模型明确提出的同区域相遇/冲突意图必须生效，不受随机相遇概率吞掉
+    const biasedPair = (() => {
+      for (const ch of group) {
+        const bias = encounterBias.get(ch.id)
+        if (!bias) continue
+        const target = group.find((x) => x.id === bias.targetId)
+        if (target && target.id !== ch.id) return { a: ch, b: target, hostile: bias.hostile }
+      }
+      return null
+    })()
+    if (!biasedPair && !rng.chance(0.48)) continue
+
+    // 模型意图优先配对同区域目标；其余按「已相识/血脉/同门」加权抽样，
+    // 陌生人仍有机会擦肩而过甚至终生不相识，不会因同处一地必然结交。
+    let a: Character
+    let b: Character | undefined
+    let forcedHostile: boolean | undefined
+    if (biasedPair) {
+      a = biasedPair.a
+      b = biasedPair.b
+      forcedHostile = biasedPair.hostile
+    } else {
+      const pairs: Array<{ a: Character; b: Character }> = []
+      const weights: number[] = []
+      for (let i = 0; i < group.length; i++) {
+        for (let j = i + 1; j < group.length; j++) {
+          const x = group[i]
+          const y = group[j]
+          pairs.push({ a: x, b: y })
+          let weight = isAcquainted(x, y) ? 6 : 1
+          if (isKin(x, y)) weight += 2
+          if (x.affiliationId && x.affiliationId === y.affiliationId) weight += 2
+          weights.push(weight)
+        }
+      }
+      if (!pairs.length) continue
+      const chosen = rng.weighted(pairs, weights)
+      // 陌生人之间多数年份只是远远望见，有限概率才真正结识
+      if (!isAcquainted(chosen.a, chosen.b) && !rng.chance(0.5)) continue
+      a = chosen.a
+      b = chosen.b
+    }
 
     const region = getRegion(draft, regionId)
     const relAB = a.relations?.[b.id]
@@ -479,11 +563,12 @@ export async function simulateYear(input: SimYearInput): Promise<SimYearResult> 
     const fRel = a.affiliationId
       ? getFaction(draft, a.affiliationId)?.relations?.[b.affiliationId ?? '']
       : undefined
-    const hostile =
+    const hostile = forcedHostile ?? (
       !sameFaction &&
       ((typeof fRel === 'number' && fRel < 0) ||
         (typeof relAB?.affinity === 'number' && relAB.affinity < -20) ||
         rng.chance(0.28))
+    )
 
     const cause = findCause([a.id, b.id])
     const factionIds = uniq([a.affiliationId, b.affiliationId].filter(Boolean) as string[])
@@ -493,22 +578,38 @@ export async function simulateYear(input: SimYearInput): Promise<SimYearResult> 
       const bAff = b.relations?.[a.id]?.affinity ?? 0
       const aTrust = relAB?.trust ?? 0
       const bTrust = b.relations?.[a.id]?.trust ?? 0
+      const firstMeet = !isAcquainted(a, b)
+      const deltaAff = firstMeet ? rng.int(1, 4) : rng.int(3, 10)
+      const deltaTrust = firstMeet ? rng.int(0, 2) : rng.int(2, 8)
+      const effects: StateChange[] = [
+        setChange(`characters.${a.id}.relations.${b.id}.affinity`, clampAffinity(aAff + deltaAff), firstMeet ? '初次相识' : '相遇结交'),
+        setChange(`characters.${b.id}.relations.${a.id}.affinity`, clampAffinity(bAff + deltaAff), firstMeet ? '初次相识' : '相遇结交'),
+        setChange(`characters.${a.id}.relations.${b.id}.trust`, clampAffinity(aTrust + deltaTrust), '相遇'),
+        setChange(`characters.${b.id}.relations.${a.id}.trust`, clampAffinity(bTrust + deltaTrust), '相遇')
+      ]
+      if (firstMeet) {
+        effects.push(
+          setChange(`characters.${a.id}.relations.${b.id}.met`, true, '初次相识'),
+          setChange(`characters.${b.id}.relations.${a.id}.met`, true, '初次相识')
+        )
+      }
       commit({
         type: 'encounter',
         importance: 2,
-        title: `${a.name}与${b.name}在${region?.name ?? '某地'}相遇`,
-        summary: `${sameFaction ? '同门相聚' : '萍水相逢'}，相谈甚欢。`,
-        narrative: `${region?.name ?? '此地'}之中，${a.name}与${b.name}不期而遇。${sameFaction ? '本是同门，自然亲近' : '一番交谈，倒也投缘'}，彼此关系更近了几分。`,
+        title: firstMeet
+          ? `${a.name}与${b.name}在${region?.name ?? '某地'}初次相识`
+          : `${a.name}与${b.name}在${region?.name ?? '某地'}相遇`,
+        summary: firstMeet
+          ? '素昧平生，互通姓名，自此结下一点缘分。'
+          : `${sameFaction ? '同门相聚' : '旧识重逢'}，相谈甚欢。`,
+        narrative: firstMeet
+          ? `${region?.name ?? '此地'}之中，${a.name}与${b.name}初次碰面。彼此互通姓名，略作寒暄，关系尚浅，来日是否深交仍未可知。`
+          : `${region?.name ?? '此地'}之中，${a.name}与${b.name}再度相逢。${sameFaction ? '本是同门，自然亲近' : '旧识相见，渐生默契'}，彼此关系更近了几分。`,
         participantIds: [a.id, b.id],
         factionIds,
         regionId,
         causeEventIds: cause,
-        effects: [
-          setChange(`characters.${a.id}.relations.${b.id}.affinity`, clampAffinity(aAff + rng.int(3, 10)), '相遇结交'),
-          setChange(`characters.${b.id}.relations.${a.id}.affinity`, clampAffinity(bAff + rng.int(3, 10)), '相遇结交'),
-          setChange(`characters.${a.id}.relations.${b.id}.trust`, clampAffinity(aTrust + rng.int(2, 8)), '相遇'),
-          setChange(`characters.${b.id}.relations.${a.id}.trust`, clampAffinity(bTrust + rng.int(2, 8)), '相遇')
-        ],
+        effects,
         visibility: 'public'
       })
       continue
@@ -537,6 +638,8 @@ export async function simulateYear(input: SimYearInput): Promise<SimYearResult> 
 
     if (lethal) {
       effects.push(setChange(`characters.${loser.id}.state.alive`, false, '战斗身亡'))
+      effects.push(setChange(`characters.${loser.id}.state.deathYear`, year, '战斗身亡'))
+      effects.push(setChange(`characters.${loser.id}.state.deathCause`, '战斗身亡', '战斗身亡'))
       effects.push(setChange(`characters.${loser.id}.state.injury`, '当场陨落', '死亡'))
       eventType = 'death'
       importance = 5
@@ -728,7 +831,11 @@ export async function simulateYear(input: SimYearInput): Promise<SimYearResult> 
 
   // ---- 9. 可选模型叙事增强：状态已由引擎裁定，模型仅润色重要事件文本；失败降级规则文案 ----
   if (model?.narrate) {
-    const major = newEvents.filter((e) => e.importance >= 3 && e.source !== 'divine').slice(0, 4)
+    // 推理型真实模型单次叙事可达数十秒，每年最多润色 2 条最重要事件，兼顾文本质量与推演吞吐
+    const major = newEvents
+      .filter((e) => e.importance >= 3 && e.source !== 'divine')
+      .sort((a, b) => b.importance - a.importance)
+      .slice(0, 2)
     for (const ev of major) {
       try {
         const participants = ev.participantIds
@@ -743,17 +850,23 @@ export async function simulateYear(input: SimYearInput): Promise<SimYearResult> 
           participants
         })
         calls += 1
-        if (out?.tokens) tokensUsed += out.tokens
         if (out) {
+          if (out.tokens) tokensUsed += out.tokens
           if (out.title) ev.title = out.title
           if (out.summary) ev.summary = out.summary
           if (out.narrative) ev.narrative = out.narrative
+        } else {
+          modelFailures += 1
         }
       } catch {
-        // 模型不可用：保留确定性规则叙事，不影响已提交状态
+        // 模型不可用：保留确定性规则叙事并计入失败信号，不影响已提交状态
+        modelFailures += 1
       }
     }
   }
+
+  // 连续失败信号（FR-4.7 / FR-10.4）：单次失败降级，年内连续两次及以上失败触发自动暂停
+  if (modelFailures >= 2) autoPauseReasons.push('modelFailure')
 
   return {
     year,
@@ -765,6 +878,7 @@ export async function simulateYear(input: SimYearInput): Promise<SimYearResult> 
     failedDivine,
     tokensUsed,
     calls,
+    modelFailures,
     autoPauseReasons,
     eventCursor: seq,
     rngState: String(rng.getState()),

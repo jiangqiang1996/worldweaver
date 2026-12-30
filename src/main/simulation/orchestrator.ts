@@ -3,25 +3,28 @@
 import { randomBytes } from 'node:crypto'
 import { join } from 'node:path'
 import { readJsonFile } from '../storage/atomic'
-import type { Character, DivineCommand, ProjectMeta, SimulationConfig, WorldEvent, WorldState } from '../../shared/schema'
-import { ProjectMetaSchema, SnapshotSchema } from '../../shared/schema'
-import { createProject, toProjectMeta } from '../../shared/engine/world'
+import type { Character, CharacterPatch, DivineCommand, ProjectMeta, SimulationConfig, WorldEvent, WorldState } from '../../shared/schema'
+import { CharacterPatchSchema, ProjectMetaSchema, SimulationConfigSchema, SnapshotSchema } from '../../shared/schema'
+import { createProject } from '../../shared/engine/world'
 import { simulateYear, type PendingDivine } from '../../shared/engine/simulate'
 import { executeDivine } from '../../shared/engine/divine'
 import { canRewind, budgetPause, truncateEventsToYear, truncateCommandsToYear, nextReroll, assertHistoryPreserved } from '../../shared/engine/timeline'
 import { advanceLive, initLiveState, toLiveView, type DialogueContext, type LiveState, type LiveView } from '../../shared/engine/live'
 import { deriveYearRng, Rng } from '../../shared/rng'
 import { computeIdWatermark, createIdGenerator } from '../../shared/ids'
-import { hashContent, hashState } from '../../shared/hash'
+import { hashState } from '../../shared/hash'
 import { normalizeCharacters } from '../../shared/engine/normalize'
 import { parseCharacterText } from '../../shared/engine/character-parse'
 import {
-  createWorld, loadWorld, listWorlds, commitYear, persistRewind, saveCommands,
+  createWorld, loadWorld, listWorlds, commitYear, persistRewind,
   saveProjectMeta, deleteWorld, exportWorldBundle, importWorldBundle,
-  acquireWorkspaceLock, readWorkspaceMeta,
+  updateCharacter, acquireWorkspaceLock, readWorkspaceMeta,
   type WorldBundle, type WorldSummary, type WorkspaceMeta
 } from '../storage/workspace'
-import { getGateway, refreshGateway, createModelPort, parseCharacterWithModel, type ModelGateway } from '../agent/model-gateway'
+import {
+  getGateway, refreshGateway, createModelPort, parseCharacterWithModel,
+  resolveAgentTemperature, type ModelGateway
+} from '../agent/model-gateway'
 import type { McpStatusPush } from '../mcp/settings'
 
 export type PushEvent =
@@ -55,7 +58,6 @@ interface ActiveRun {
   cancelRequested: boolean
   pauseRequested: boolean
   pendingDivine: PendingDivine[]
-  pendingCommands: DivineCommand[]
   lastMessage?: string
 }
 
@@ -75,7 +77,10 @@ interface LiveRuntime {
   dirty: boolean
   dialogueTokens: number
   dialogueCalls: number
+  dialogueCallsThisTick: number
   busy: boolean
+  /** 正在执行的 tick；停止实时模拟时须等待其完成，避免最后一个 tick 的事件丢失。 */
+  ticking?: Promise<void>
 }
 
 export interface CreateWorldInput {
@@ -116,27 +121,24 @@ export class SimulationOrchestrator {
     this.lockRelease = null
   }
 
-  private getRun(worldId: string, bundle?: WorldBundle, gateway?: ModelGateway): ActiveRun {
+  private getRun(worldId: string, bundle?: WorldBundle): ActiveRun {
     let run = this.runs.get(worldId)
     if (!run) {
-      const pending: DivineCommand[] = bundle ? bundle.commands.filter((c) => c.status === 'pending') : []
       run = {
         worldId,
         runState: 'idle',
         targetYear: bundle?.project.frontier ?? 0,
         cancelRequested: false,
         pauseRequested: false,
-        pendingDivine: pending.map((c) => ({ commandId: c.id, rawText: c.rawText })),
-        pendingCommands: pending
+        pendingDivine: []
       }
       this.runs.set(worldId, run)
-      void gateway
     }
     return run
   }
 
-  getRunStatus(worldId: string): RunStatus {
-    const run = this.runs.get(worldId)
+  getRunStatus(worldId: string, bundle?: WorldBundle): RunStatus {
+    const run = this.runs.get(worldId) ?? (bundle ? this.getRun(worldId, bundle) : undefined)
     return {
       runState: run?.runState ?? 'idle',
       currentYear: run?.targetYear ?? 0,
@@ -183,7 +185,8 @@ export class SimulationOrchestrator {
           appearance: fields.appearance ?? draft.profile.appearance,
           identity: fields.identity ?? draft.profile.identity
         }
-        if (fields.personality.length) draft.personality = fields.personality
+        if (fields.lifespanYears) draft.state = { ...draft.state, lifespanYears: fields.lifespanYears }
+      if (fields.personality.length) draft.personality = fields.personality
         if (fields.goals.length) draft.goals = fields.goals.map(text => ({ text, priority: 1 }))
         draft.definitionRaw = item.raw
         parsed.push(draft)
@@ -226,10 +229,48 @@ export class SimulationOrchestrator {
 
   async updateConfig(worldId: string, patch: Partial<SimulationConfig>): Promise<SimulationConfig> {
     const bundle = await loadWorld(this.root, worldId)
-    const config = { ...bundle.project.config, ...patch }
+    if (patch.startYear !== undefined && patch.startYear !== bundle.project.startYear) {
+      throw new Error('起始年份决定时间轴基线，禁止在运行中修改。')
+    }
+    if (patch.rerollCount !== undefined && patch.rerollCount !== bundle.project.config.rerollCount) {
+      throw new Error('重演计数只能由回退操作递增，禁止直接修改。')
+    }
+    // 嵌套对象按字段浅合并，避免局部预算/自动暂停补丁抹掉其余开关
+    const merged = {
+      ...bundle.project.config,
+      ...patch,
+      ...(patch.budgets ? { budgets: { ...bundle.project.config.budgets, ...patch.budgets } } : {}),
+      ...(patch.autoPause ? { autoPause: { ...bundle.project.config.autoPause, ...patch.autoPause } } : {})
+    }
+    const config = SimulationConfigSchema.parse(merged)
     await saveProjectMeta(this.root, worldId, { ...bundle.project, config })
+    // 实时运行时的 project 缓存参与后续 commitYear，必须同步最新配置，否则会覆盖运行中的配置变更
+    const rt = this.lives.get(worldId)
+    if (rt) {
+      rt.project = { ...rt.project, config }
+      if (patch.liveSpeed !== undefined) {
+        rt.live.speed = config.liveSpeed
+        rt.lastTickMs = Date.now()
+      }
+    }
     this.emit({ type: 'world:updated', worldId, reason: 'config' })
     return config
+  }
+
+  /** 编辑在世角色档案（含 Agent 温度）；已故角色与运行中的世界拒绝编辑。 */
+  async updateCharacter(worldId: string, characterId: string, patch: CharacterPatch): Promise<Character> {
+    const parsed = CharacterPatchSchema.parse(patch)
+    const run = this.runs.get(worldId)
+    if (run?.runState === 'running') throw new Error('模拟运行中，请先暂停后再编辑角色。')
+    const next = await updateCharacter(this.root, worldId, characterId, parsed)
+    const updated = next.characters.find((c) => c.id === characterId)
+    if (!updated) throw new Error(`角色 ${characterId} 不存在。`)
+    const rt = this.lives.get(worldId)
+    if (rt) {
+      rt.state = { ...rt.state, characters: rt.state.characters.map((c) => c.id === characterId ? updated : c) }
+    }
+    this.emit({ type: 'world:updated', worldId, reason: 'character' })
+    return updated
   }
 
   // ==================== 上帝视角实时模拟（连续时间 + 移动 + 对话） ====================
@@ -247,15 +288,26 @@ export class SimulationOrchestrator {
     const gw = getGateway()
     if (!gw) return async () => null
     return async (ctx) => {
+      // 单个 100ms tick 最多 2 次真实模型对白，避免高倍速下请求堆积与限流
+      if (rt.dialogueCallsThisTick >= 2) return null
+      rt.dialogueCallsThisTick += 1
       const prompt = [
         '你是世界模拟器中的对白生成器。为即将相遇的两位角色各写 1 句符合其性格、身份与当前关系的中文对白，可补 1 句简短旁白。',
         '只输出 JSON 字符串数组，例如 ["「……」","「……」"]，不要任何解释。',
         `世界基调：${rt.project.config.narrativeStyle}｜地点：${ctx.regionName}｜时间：${ctx.dateLabel}`,
         `话题：${ctx.topic}｜好感度：${ctx.affinity}${ctx.sameFaction ? '｜同门' : ''}`,
         `角色甲：${ctx.a.name}｜${ctx.a.definitionRaw || ctx.a.profile.identity || ''}｜性格：${ctx.a.personality.join('、') || '未定'}`,
-        `角色乙：${ctx.b.name}｜${ctx.b.definitionRaw || ctx.b.profile.identity || ''}｜性格：${ctx.b.personality.join('、') || '未定'}`
+        `角色乙：${ctx.b.name}｜${ctx.b.definitionRaw || ctx.b.profile.identity || ''}｜性格：${ctx.b.personality.join('、') || '未定'}`,
+        `相识状态：${ctx.acquainted ? '旧识' : '素昧平生'}（请据此选择称呼与语气）`
       ].join('\n')
-      const out = await gw.complete(prompt, { maxTokens: 700, temperature: 0.85 })
+      const out = await gw.complete(prompt, {
+        maxTokens: 700,
+        temperature: resolveAgentTemperature(
+          [ctx.a.agent?.temperature, ctx.b.agent?.temperature],
+          gw.defaultTemperature
+        ),
+        timeoutMs: 45_000
+      })
       if (!out) return null
       rt.dialogueTokens += out.tokens ?? 0
       rt.dialogueCalls += 1
@@ -291,7 +343,7 @@ export class SimulationOrchestrator {
     // 实时层的不变式：世界时钟年份 === project.frontier。
     // 启动时先结算起始年（年龄/寿元/神谕等），使该年内的实时事件处于已提交前沿内。
     const firstYear = bundle.project.frontier + 1
-    const annualRng = deriveYearRng(cfg.seed, worldId, firstYear, cfg.rerollCount, cfg.rerollSalt)
+    const annualRng = deriveYearRng(cfg.seed, firstYear, cfg.rerollCount, cfg.rerollSalt)
     const gw = getGateway()
     const firstResult = await simulateYear({
       worldId,
@@ -311,13 +363,12 @@ export class SimulationOrchestrator {
       events: firstResult.events,
       commands: [],
       rngState: firstResult.rngState,
+      eventCursor: eventCursorOf(firstEvents),
       tokensUsed: firstResult.tokensUsed,
       calls: firstResult.calls
     })
-    const firstMeta = applyCommitStats(firstProject, firstResult.tokensUsed, firstResult.calls, firstResult.events.length, firstYear)
-
     const rng = deriveYearRng(
-      cfg.seed, worldId, firstYear, cfg.rerollCount, `${cfg.rerollSalt}:live`
+      cfg.seed, firstYear, cfg.rerollCount, `${cfg.rerollSalt}:live`
     )
     const eventSequence = firstEvents.reduce((m, e) => Math.max(m, e.sequence), 0)
     const { state, live } = initLiveState({
@@ -329,21 +380,22 @@ export class SimulationOrchestrator {
       rng
     })
     live.running = true
-    // 坐标与初始位置作为当前前沿的检查点落盘（不改变前沿与历史）
-    await commitYear(this.root, worldId, {
-      project: firstMeta,
+    // 坐标与初始位置作为当前前沿的检查点落盘（不改变前沿、历史与统计）
+    const checkpoint = await commitYear(this.root, worldId, {
+      project: firstProject,
       state,
       events: [],
       commands: [],
       rngState: String(rng.getState()),
+      eventCursor: eventCursorOf(firstEvents),
       tokensUsed: 0,
       calls: 0
     })
     const runtime: LiveRuntime = {
       worldId, live, state, events: [], history: firstEvents, commands: [],
-      project: firstMeta,
+      project: checkpoint,
       rng, timer: null, lastTickMs: Date.now(), lastFlushMs: Date.now(), lastFrameMs: 0,
-      dirty: false, dialogueTokens: 0, dialogueCalls: 0, busy: false
+      dirty: false, dialogueTokens: 0, dialogueCalls: 0, dialogueCallsThisTick: 0, busy: false
     }
     this.lives.set(worldId, runtime)
     runtime.timer = setInterval(() => { void this.tickLive(runtime) }, 100)
@@ -383,35 +435,43 @@ export class SimulationOrchestrator {
     rt.live.running = false
     if (rt.timer) clearInterval(rt.timer)
     rt.timer = null
+    // 等待在途 tick（可能正在等待真实模型返回）结算完毕，再落盘并移除运行时
+    if (rt.ticking) await rt.ticking.catch(() => undefined)
     this.lives.delete(worldId)
     await this.flushLive(rt)
     this.emitLiveFrame(rt)
   }
 
   private async flushLive(rt: LiveRuntime): Promise<void> {
-    if (!rt.dirty) return
+    if (!rt.dirty && rt.events.length === 0 && rt.commands.length === 0) return
     const events = rt.events.splice(0)
     const commands = rt.commands.splice(0)
     const tokensUsed = rt.dialogueTokens
     const calls = rt.dialogueCalls
     rt.dialogueTokens = 0
     rt.dialogueCalls = 0
-    const year = rt.project.frontier
-    await commitYear(this.root, rt.worldId, {
+    rt.project = await commitYear(this.root, rt.worldId, {
       project: rt.project,
       state: rt.state,
       events,
       commands,
       rngState: String(rt.rng.getState()),
+      eventCursor: eventCursorOf(rt.history),
       tokensUsed,
       calls
     })
-    rt.project = applyCommitStats(rt.project, tokensUsed, calls, events.length, year)
     rt.lastFlushMs = Date.now()
     rt.dirty = false
   }
 
-  private async tickLive(rt: LiveRuntime): Promise<void> {
+  private tickLive(rt: LiveRuntime): void {
+    if (rt.ticking) return
+    const task = this.runTickLive(rt)
+    rt.ticking = task
+    void task.finally(() => { if (rt.ticking === task) rt.ticking = undefined })
+  }
+
+  private async runTickLive(rt: LiveRuntime): Promise<void> {
     if (!rt.live.running || rt.busy) return
     const now = Date.now()
     // 允许累积至多 1 秒，避免高倍速下因单帧耗时而丢失世界时间
@@ -419,6 +479,7 @@ export class SimulationOrchestrator {
     rt.lastTickMs = now
     if (deltaMs <= 0) return
     rt.busy = true
+    rt.dialogueCallsThisTick = 0
     try {
       const result = await advanceLive({
         live: rt.live,
@@ -437,7 +498,7 @@ export class SimulationOrchestrator {
         for (const completed of result.completedYears) {
           const year = completed + 1
           const cfg = rt.project.config
-          const yearRng = deriveYearRng(cfg.seed, rt.worldId, year, cfg.rerollCount, cfg.rerollSalt)
+          const yearRng = deriveYearRng(cfg.seed, year, cfg.rerollCount, cfg.rerollSalt)
           const gw = getGateway()
           const yearResult = await simulateYear({
             worldId: rt.worldId,
@@ -459,16 +520,16 @@ export class SimulationOrchestrator {
           rt.dialogueTokens = 0
           rt.dialogueCalls = 0
           const nextProject: ProjectMeta = { ...rt.project, frontier: year }
-          await commitYear(this.root, rt.worldId, {
+          rt.project = await commitYear(this.root, rt.worldId, {
             project: nextProject,
             state: rt.state,
             events: deltaEvents,
             commands: [],
             rngState: yearResult.rngState,
+            eventCursor: eventCursorOf(rt.history),
             tokensUsed,
             calls
           })
-          rt.project = applyCommitStats(nextProject, tokensUsed, calls, deltaEvents.length, year)
           rt.dirty = false
           rt.lastFlushMs = Date.now()
           this.emit({
@@ -477,24 +538,41 @@ export class SimulationOrchestrator {
           })
           this.emit({ type: 'world:updated', worldId: rt.worldId, reason: 'live:year', message: `实时世界已跨入第 ${year + 1} 年` })
 
-          // 自动暂停 / 预算熔断
+          // 自动暂停 / 预算熔断（统计账本已累计本年全部对白与结算 token）
           const budget = budgetPause({
-            tokensThisYear: tokensUsed,
+            tokensThisYear: rt.project.stats.tokensByYear[String(year)] ?? 0,
             totalTokens: rt.project.stats.totalTokens,
             perYearLimit: cfg.budgets.perYearTokens,
             totalLimit: cfg.budgets.totalTokens,
             hardStop: cfg.budgets.hardStop
           })
           const reasons = yearResult.autoPauseReasons.filter((r) => cfg.autoPause[r as keyof typeof cfg.autoPause])
-          if ((budget.pause && cfg.autoPause.budget) || reasons.includes('characterDeath') || reasons.includes('majorEvent')) {
+          if ((budget.pause && cfg.autoPause.budget) || reasons.length > 0) {
             rt.live.running = false
-            const msg = budget.pause ? budget.reason : reasons.includes('characterDeath') ? '有角色陨落，实时模拟已自动暂停。' : '检测到重大事件，实时模拟已自动暂停。'
+            const msg = budget.pause && cfg.autoPause.budget
+              ? budget.reason
+              : reasons.includes('characterDeath')
+                ? '有角色陨落，实时模拟已自动暂停。'
+                : reasons.includes('modelFailure')
+                  ? '模型连续失败，实时模拟已自动暂停。'
+                  : '检测到重大事件，实时模拟已自动暂停。'
             this.emit({ type: 'sim:progress', worldId: rt.worldId, currentYear: year, targetYear: year, runState: 'paused', events: [], tokensUsed: 0, message: msg })
             break
           }
         }
       } else if (rt.dirty && now - rt.lastFlushMs >= 1000) {
         await this.flushLive(rt)
+        const liveBudget = budgetPause({
+          tokensThisYear: rt.project.stats.tokensByYear[String(rt.project.frontier)] ?? 0,
+          totalTokens: rt.project.stats.totalTokens,
+          perYearLimit: rt.project.config.budgets.perYearTokens,
+          totalLimit: rt.project.config.budgets.totalTokens,
+          hardStop: rt.project.config.budgets.hardStop
+        })
+        if (liveBudget.pause && rt.project.config.autoPause.budget) {
+          rt.live.running = false
+          this.emit({ type: 'sim:progress', worldId: rt.worldId, currentYear: rt.project.frontier, targetYear: rt.project.frontier, runState: 'paused', events: [], tokensUsed: 0, message: liveBudget.reason })
+        }
       }
 
       if (now - rt.lastFrameMs >= 90) this.emitLiveFrame(rt)
@@ -528,17 +606,12 @@ export class SimulationOrchestrator {
       eventIds: []
     }
     if (run.runState === 'running') {
-      run.pendingDivine.push({ commandId: cmd.id, rawText: trimmed })
-      run.pendingCommands.push(cmd)
+      run.pendingDivine.push({ commandId: cmd.id, rawText: trimmed, createdAt: cmd.createdAt })
       run.pauseRequested = true
-      await saveCommands(this.root, worldId, [...bundle.commands, cmd])
       this.emit({ type: 'world:updated', worldId, reason: 'divine:queued', message: '神谕已入队，将在当前年份结算边界生效并自动暂停。' })
       return { applied: false, queued: true, message: '神谕已入队，将在当前年份结算后生效。' }
     }
     const result = await this.applyDivineNow(bundle, cmd)
-    await saveCommands(this.root, worldId, bundle.commands.some((c) => c.id === cmd.id)
-      ? bundle.commands.map((c) => c.id === cmd.id ? result.command : c)
-      : [...bundle.commands, result.command])
     if (result.ok) {
       this.emit({ type: 'world:updated', worldId, reason: 'divine:applied', message: result.command.intent?.interpretation })
       return { applied: true, queued: false, message: result.command.intent?.interpretation ?? '神谕已生效。' }
@@ -604,38 +677,44 @@ export class SimulationOrchestrator {
             exec = retry
           }
         }
-      } catch {
-        // 模型不可用：保留规则解析失败原因，原文不丢
+      } catch (err) {
+        console.warn('[WorldWeaver] 神谕模型归一化失败，保留规则解析结果:', err instanceof Error ? err.message : String(err))
       }
     }
-    if (!exec.ok || !exec.event) {
-      return { ok: false, command: { ...cmd, status: 'failed', year, error: exec.error } }
-    }
+    const frontierSnap = SnapshotSchema.safeParse(
+      await readJsonFile<unknown>(join(this.root, 'worlds', project.id, 'snapshots', `${project.frontier}.json`))
+    )
+    const fallbackRng = deriveYearRng(
+      project.config.seed, year, project.config.rerollCount, project.config.rerollSalt
+    )
+    const rngState = frontierSnap.success ? frontierSnap.data.rngState : String(fallbackRng.getState())
 
-    const nextState = exec.state
-    const nextProject: ProjectMeta = {
-      ...project,
-      frontier: year,
-      stats: {
-        ...project.stats,
-        eventsByYear: {
-          ...project.stats.eventsByYear,
-          [String(year)]: (project.stats.eventsByYear[String(year)] ?? 0) + 1
-        }
-      }
+    if (!exec.ok || !exec.event) {
+      // 失败神谕同样留痕（原文 + 失败原因），但不改动世界状态、事件与前沿年份。
+      // 尚未推进前沿时（frontier = startYear - 1），失败记录归入当前前沿年份，避免被 loadWorld 当作未来日志清除。
+      const failed: DivineCommand = { ...cmd, status: 'failed', year: project.frontier, error: exec.error }
+      await commitYear(this.root, project.id, {
+        project,
+        state: bundle.state,
+        events: [],
+        commands: [failed],
+        rngState,
+        eventCursor: eventCursorOf(bundle.events),
+        tokensUsed: divineTokens,
+        calls: divineCalls
+      })
+      return { ok: false, command: failed }
     }
     await commitYear(this.root, project.id, {
-      project: nextProject,
-      state: nextState,
+      project: { ...project, frontier: year },
+      state: exec.state,
       events: [exec.event],
       commands: [{ ...cmd, status: 'applied', year, intent: exec.intent, eventIds: exec.eventIds }],
-      rngState: '',
+      rngState,
+      eventCursor: eventCursorOf([...bundle.events, exec.event]),
       tokensUsed: divineTokens,
       calls: divineCalls
     })
-    if (divineTokens || divineCalls) {
-      await saveProjectMeta(this.root, project.id, applyCommitStats(nextProject, divineTokens, divineCalls, 0, year))
-    }
     return {
       ok: true,
       command: { ...cmd, status: 'applied', year, intent: exec.intent, eventIds: exec.eventIds }
@@ -662,18 +741,17 @@ export class SimulationOrchestrator {
     try {
       while (completed < targetYear) {
         if (run.cancelRequested) { run.lastMessage = '已取消快进'; break }
-        if (run.pauseRequested) { run.lastMessage = '已暂停'; break }
+        // 队列中的神谕在年度事务开头生效，最多每年消化一条，保证年份边界语义；
+        // 即使入队同时设置了 pauseRequested，也要先让已入队神谕在当前年份边界结算。
+        const divine: PendingDivine[] = run.pendingDivine.length ? [run.pendingDivine.shift()!] : []
+        if (run.pauseRequested && divine.length === 0) { run.lastMessage = '已暂停'; break }
         const year = completed + 1
         const rng = deriveYearRng(
           current.project.config.seed,
-          worldId,
           year,
           current.project.config.rerollCount,
           current.project.config.rerollSalt
         )
-        // 队列中的神谕在年度事务开头生效，最多每年消化一条，保证年份边界语义
-        const divine: PendingDivine[] = run.pendingDivine.length ? [run.pendingDivine.shift()!] : []
-        const divineCmd: DivineCommand | undefined = run.pendingCommands.shift()
         const result = await simulateYear({
           worldId,
           year,
@@ -685,36 +763,36 @@ export class SimulationOrchestrator {
           model: port
         })
 
-        const applied = result.appliedCommandIds.includes(divine[0]?.commandId)
-        const divineRecord: DivineCommand[] = divineCmd ? [{
-          ...divineCmd,
+        const pending = divine[0]
+        const applied = pending ? result.appliedCommandIds.includes(pending.commandId) : false
+        const execution = pending ? result.divineResults.find((d) => d.commandId === pending.commandId) : undefined
+        const divineRecord: DivineCommand[] = pending ? [{
+          id: pending.commandId,
+          rawText: pending.rawText,
+          createdAt: pending.createdAt,
           year,
           status: applied ? 'applied' : 'failed',
-          intent: result.divineResults.find((d) => d.commandId === divineCmd.id)?.intent,
-          eventIds: result.divineResults.find((d) => d.commandId === divineCmd.id)?.eventIds ?? [],
-          error: applied ? undefined : (result.failedDivine.find((f) => f.commandId === divineCmd.id)?.error ?? '神谕生效失败')
+          intent: execution?.intent,
+          eventIds: execution?.eventIds ?? [],
+          error: applied ? undefined : (result.failedDivine.find((f) => f.commandId === pending.commandId)?.error ?? '神谕生效失败')
         }] : []
 
         const nextEvents = [...current.events, ...result.events]
         const nextCommands = [...current.commands, ...divineRecord]
-        const nextProject: ProjectMeta = {
-          ...current.project,
-          frontier: year,
-          stats: { ...current.project.stats }
-        }
-        await commitYear(this.root, worldId, {
-          project: nextProject,
+        const committed = await commitYear(this.root, worldId, {
+          project: { ...current.project, frontier: year },
           state: result.state,
           events: result.events,
           commands: divineRecord,
           rngState: result.rngState,
+          eventCursor: eventCursorOf(nextEvents),
           tokensUsed: result.tokensUsed,
           calls: result.calls
         })
         completed = year
         current = {
           ...current,
-          project: nextProject,
+          project: committed,
           state: result.state,
           events: nextEvents,
           commands: nextCommands,
@@ -733,19 +811,19 @@ export class SimulationOrchestrator {
 
         // 自动暂停与预算熔断判定
         const budget = budgetPause({
-          tokensThisYear: result.tokensUsed,
-          totalTokens: nextProject.stats.totalTokens,
+          tokensThisYear: committed.stats.tokensByYear[String(year)] ?? 0,
+          totalTokens: committed.stats.totalTokens,
           perYearLimit: current.project.config.budgets.perYearTokens,
           totalLimit: current.project.config.budgets.totalTokens,
           hardStop: current.project.config.budgets.hardStop
         })
+        const pauseReasons = result.autoPauseReasons.filter((r) => current.project.config.autoPause[r as keyof SimulationConfig['autoPause']])
         if (budget.pause && current.project.config.autoPause.budget) {
           run.pauseRequested = true
           run.lastMessage = budget.reason
           this.emit({ type: 'sim:progress', worldId, currentYear: year, targetYear, runState: 'paused', events: [], tokensUsed: 0, message: budget.reason })
           break
         }
-        const pauseReasons = result.autoPauseReasons.filter((r) => current.project.config.autoPause[r as keyof SimulationConfig['autoPause']])
         if (pauseReasons.length > 0 || divine.length > 0) {
           run.pauseRequested = true
           const reasonMap: Record<string, string> = {
@@ -852,9 +930,8 @@ export class SimulationOrchestrator {
       commands
     })
 
-    // 清空队列：被丢弃未来的神谕不得残留
-    run.pendingDivine = commands.filter((c) => c.status === 'pending').map((c) => ({ commandId: c.id, rawText: c.rawText }))
-    run.pendingCommands = commands.filter((c) => c.status === 'pending')
+    // 运行态在 rewind 前已停止；被丢弃未来的神谕随 divine.jsonl 截断一并作废
+    run.pendingDivine = []
     run.runState = 'idle'
     run.targetYear = targetYear
     run.lastMessage = `已回退至第 ${targetYear} 年，随机源已重新采样（第 ${reroll.rerollCount} 次重演）。`
@@ -905,7 +982,7 @@ export class SimulationOrchestrator {
     if (!gw) return { text: summary, usedModel: false }
     const out = await gw.complete(
       `根据以下已发生事件，改写成一段连贯的中文小说章节初稿，不改变任何事实与因果，文风：${opts.style ?? bundle.project.config.narrativeStyle}。\n\n${summary}`,
-      { maxTokens: 1600, temperature: 0.85 }
+      { maxTokens: 2400, temperature: gw.defaultTemperature, timeoutMs: 90_000 }
     )
     if (!out) return { text: summary, usedModel: false }
     return { text: out.text, usedModel: true }
@@ -913,7 +990,9 @@ export class SimulationOrchestrator {
 
   async parseCharacterTexts(raws: string[]): Promise<Array<{ fields: Character; usedModel: boolean }>> {
     const gw = getGateway()
-    return Promise.all(raws.map(async (raw) => {
+    const out: Array<{ fields: Character; usedModel: boolean }> = []
+    // 串行解析：本机模型网关对并发请求容易限流，逐个解析既稳定又保持输入顺序
+    for (const raw of raws) {
       const { fields, usedModel } = await parseCharacterWithModel(raw, gw)
       const draft = parseCharacterText(raw)
       draft.name = fields.name || draft.name
@@ -924,11 +1003,13 @@ export class SimulationOrchestrator {
         appearance: fields.appearance ?? draft.profile.appearance,
         identity: fields.identity ?? draft.profile.identity
       }
+      if (fields.lifespanYears) draft.state = { ...draft.state, lifespanYears: fields.lifespanYears }
       if (fields.personality.length) draft.personality = fields.personality
       if (fields.goals.length) draft.goals = fields.goals.map((text) => ({ text, priority: 1 }))
       draft.definitionRaw = raw.trim()
-      return { fields: draft, usedModel }
-    }))
+      out.push({ fields: draft, usedModel })
+    }
+    return out
   }
 
   async exportWorld(worldId: string): Promise<Record<string, unknown>> {
@@ -946,23 +1027,6 @@ function clampLiveSpeed(speed: number): number {
   return Number.isFinite(speed) && speed > 0 ? Math.min(speed, 525_600_000) : 60
 }
 
-/** 与 commitYear 内统计口径保持一致的元数据累加。 */
-function applyCommitStats(project: ProjectMeta, tokensUsed: number, calls: number, eventCount: number, year: number): ProjectMeta {
-  return {
-    ...project,
-    updatedAt: new Date().toISOString(),
-    stats: {
-      ...project.stats,
-      totalTokens: project.stats.totalTokens + tokensUsed,
-      totalCalls: project.stats.totalCalls + calls,
-      tokensByYear: {
-        ...project.stats.tokensByYear,
-        [String(year)]: (project.stats.tokensByYear[String(year)] ?? 0) + tokensUsed
-      },
-      eventsByYear: {
-        ...project.stats.eventsByYear,
-        [String(year)]: (project.stats.eventsByYear[String(year)] ?? 0) + eventCount
-      }
-    }
-  }
+function eventCursorOf(events: readonly WorldEvent[]): number {
+  return events.reduce((max, e) => Math.max(max, e.sequence), 0)
 }

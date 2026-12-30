@@ -60,7 +60,7 @@
             <n-button size="tiny" quaternary @click="open(w.id)">打开</n-button>
             <n-button size="tiny" quaternary @click="rename(w)">重命名</n-button>
             <n-button size="tiny" quaternary @click="exportBundle(w.id)">导出</n-button>
-            <n-popconfirm @positive-click="remove(w)">
+            <n-popconfirm positive-text="确定" negative-text="取消" @positive-click="remove(w)">
               <template #trigger>
                 <n-button size="tiny" quaternary type="error">删除</n-button>
               </template>
@@ -78,7 +78,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref } from 'vue'
+import { onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { useMessage } from 'naive-ui'
 import { api } from '../api'
@@ -91,6 +91,9 @@ const message = useMessage()
 const showRename = ref(false)
 const renameValue = ref('')
 const renamingId = ref('')
+
+/** 返回世界库时刷新列表，保证外部 MCP / 其他窗口创建的世界立即可见。 */
+onMounted(() => { void store.loadWorlds() })
 
 function formatTime(iso: string) {
   try { return new Date(iso).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) }

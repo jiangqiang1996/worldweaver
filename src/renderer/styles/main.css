@@ -135,6 +135,38 @@ button, input, textarea, select { font-family: inherit; }
   height: 52px; flex-shrink: 0; display: flex; align-items: center; justify-content: space-between;
   padding: 0 18px; border-bottom: 1px solid var(--ww-border); background: var(--ww-surface); gap: 12px;
 }
+
+/* Windows 隐藏原生白色标题栏后：应用顶栏兼任可拖拽窗口标题栏，
+   右侧为系统覆盖的最小化/最大化/关闭按钮预留安全区（约 3×46px + 呼吸位）。
+   仅 html.ww-win（Windows）生效，macOS/Linux 维持原生边框与布局。 */
+html.ww-win .wb-topbar,
+html.ww-win .ww-topbar {
+  -webkit-app-region: drag;
+  user-select: none;
+  padding-right: 150px;
+}
+html.ww-win .wb-topbar button,
+html.ww-win .wb-topbar a,
+html.ww-win .wb-topbar input,
+html.ww-win .wb-topbar select,
+html.ww-win .wb-topbar textarea,
+html.ww-win .wb-topbar [role="button"],
+html.ww-win .wb-topbar .n-button,
+html.ww-win .wb-topbar .n-select,
+html.ww-win .wb-topbar .n-input,
+html.ww-win .wb-topbar .n-switch,
+html.ww-win .ww-topbar button,
+html.ww-win .ww-topbar a,
+html.ww-win .ww-topbar input,
+html.ww-win .ww-topbar select,
+html.ww-win .ww-topbar textarea,
+html.ww-win .ww-topbar [role="button"],
+html.ww-win .ww-topbar .n-button,
+html.ww-win .ww-topbar .n-select,
+html.ww-win .ww-topbar .n-input,
+html.ww-win .ww-topbar .n-switch {
+  -webkit-app-region: no-drag;
+}
 .wb-title { font-family: var(--ww-serif); font-size: 17px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 260px; }
 .wb-year { font-family: var(--ww-serif); font-size: 14px; color: var(--ww-accent); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .wb-status { font-size: 11.5px; color: var(--ww-muted); white-space: nowrap; }
@@ -186,6 +218,11 @@ button, input, textarea, select { font-family: inherit; }
 }
 .archive-row:last-child { border-bottom: 1px solid var(--ww-border); }
 .archive-row:hover { background: var(--ww-surface-2); }
+.archive-row.dead {
+  opacity: 0.46; filter: grayscale(1); cursor: default; background: var(--ww-surface-2);
+}
+.archive-row.dead:hover { background: var(--ww-surface-2); }
+.archive-row.dead .archive-name { text-decoration: line-through; text-decoration-thickness: 1px; }
 .archive-name { font-family: var(--ww-serif); font-size: 14.5px; font-weight: 600; }
 .archive-sub { color: var(--ww-muted); font-size: 11.5px; margin-top: 2px; }
 .ww-pill {

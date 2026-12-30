@@ -12,13 +12,13 @@ export const IPC = {
   WORLDS_RENAME: 'ww:worlds:rename',
   WORLDS_DELETE: 'ww:worlds:delete',
   WORLDS_ADVANCE: 'ww:worlds:advance',
-  WORLDS_STEP: 'ww:worlds:step',
   WORLDS_FAST_FORWARD: 'ww:worlds:fast-forward',
   WORLDS_PAUSE: 'ww:worlds:pause',
   WORLDS_CANCEL: 'ww:worlds:cancel',
   WORLDS_REWIND: 'ww:worlds:rewind',
   WORLDS_DIVINE: 'ww:worlds:divine',
   WORLDS_CONFIG: 'ww:worlds:config',
+  WORLDS_CHARACTER_UPDATE: 'ww:worlds:character-update',
   WORLDS_STATUS: 'ww:worlds:status',
   WORLDS_SNAPSHOT: 'ww:worlds:snapshot',
   WORLDS_EXPORT: 'ww:worlds:export',
@@ -30,33 +30,60 @@ export const IPC = {
   LIVE_PAUSE: 'ww:live:pause',
   LIVE_SPEED: 'ww:live:speed',
   LIVE_VIEW: 'ww:live:view',
-  LIVE_STOP: 'ww:live:stop',
   MCP_SETTINGS_GET: 'ww:mcp:settings:get',
   MCP_SETTINGS_SAVE: 'ww:mcp:settings:save',
   MCP_TOKEN_REGENERATE: 'ww:mcp:token:regenerate',
+  TITLEBAR_SET_OVERLAY: 'ww:titlebar:set-overlay',
   PUSH: 'ww:push'
 } as const
 
 export type IpcChannel = (typeof IPC)[keyof typeof IPC]
 
-/** 渲染层 -> 主进程的请求载荷（统一单对象，便于扩展）。 */
-export interface AdvancePayload {
-  worldId: string
-  years?: number
-}
-export interface FastForwardPayload {
-  worldId: string
-  targetYear: number
-}
-export interface RewindPayload {
-  worldId: string
-  targetYear: number
-  rerollToFrontier?: boolean
-}
-export interface DivinePayload {
-  worldId: string
-  text: string
-}
+/** 渲染层 -> 主进程的请求载荷（统一单对象，与 preload/api.d.ts 对齐）。 */
 export interface WorldIdPayload {
   worldId: string
+}
+export interface AdvancePayload extends WorldIdPayload {
+  years?: number
+}
+export interface FastForwardPayload extends WorldIdPayload {
+  targetYear: number
+}
+export interface RewindPayload extends FastForwardPayload {
+  rerollToFrontier?: boolean
+}
+export interface SnapshotPayload extends WorldIdPayload {
+  year: number
+}
+export interface DivinePayload extends WorldIdPayload {
+  text: string
+}
+export interface RenamePayload extends WorldIdPayload {
+  name: string
+}
+export interface ConfigPayload extends WorldIdPayload {
+  config?: Record<string, unknown>
+}
+export interface CharacterUpdatePayload extends WorldIdPayload {
+  characterId: string
+  patch: Record<string, unknown>
+}
+export interface ChapterPayload extends WorldIdPayload {
+  fromYear: number
+  toYear: number
+  style?: string
+}
+export interface ParseCharactersPayload {
+  texts: string[]
+}
+export interface LiveStartPayload extends WorldIdPayload {
+  speed?: number
+}
+export interface LiveSpeedPayload extends WorldIdPayload {
+  speed: number
+}
+export interface TitlebarOverlayPayload {
+  color?: string
+  symbolColor?: string
+  height?: number
 }

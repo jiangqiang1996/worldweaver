@@ -41,7 +41,7 @@
 
         <div class="ww-row" style="justify-content: flex-end; margin-top: 8px">
           <n-button :loading="testing" @click="test">测试连接</n-button>
-          <n-button type="primary" :loading="saving" @click="save">保存设置</n-button>
+          <n-button type="primary" :loading="saving" @click="onSave">保存设置</n-button>
         </div>
         <div v-if="testResult" class="settings-note" style="margin: 12px 0 0; border-left-color: var(--ww-pine)"
           :style="testResult.ok ? {} : { borderLeftColor: 'var(--ww-danger)' }">
@@ -58,7 +58,7 @@
           </n-tag>
         </div>
         <div class="settings-note">
-          开启后，外部 AI 软件可通过标准 MCP（Streamable HTTP，兼容旧版 HTTP+SSE）直接查询与操作世界：创建/编辑世界、推进与回退时间轴、下达神谕、查看编年史、控制实时模拟等。
+          开启后，外部 AI 软件可通过标准 MCP（2026-07-28 无状态 Streamable HTTP）直接查询与操作世界：创建/编辑世界、推进与回退时间轴、下达神谕、查看编年史、控制实时模拟等。
           默认仅监听本机并开启 Bearer 令牌鉴权，令牌经系统加密存储；关闭开关或退出应用即停止服务。
         </div>
 
@@ -129,13 +129,7 @@
         </div>
       </div>
 
-      <div class="wizard-section">
-        <h3>关于</h3>
-        <div class="ww-muted" style="font-size: 12px; line-height: 1.9">
-          WorldWeaver 世界织者 · 本地优先、多角色 Agent 驱动的世界模拟器与自动编年史。<br />
-          技术栈：Electron + Vue 3 + Naive UI + TypeScript + zod + DeepSeek Harness（dsh）+ AI SDK + CodeMirror 6。
-        </div>
-      </div>
+      <AboutPanel />
     </div>
   </div>
 </template>
@@ -145,6 +139,7 @@ import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useMessage } from 'naive-ui'
 import { useWorldStore } from '../stores/world'
+import AboutPanel from '../components/AboutPanel.vue'
 
 const router = useRouter()
 const store = useWorldStore()
@@ -206,6 +201,9 @@ onMounted(() => {
   syncMcpForm()
 })
 watch(() => store.mcpSettings, syncMcpForm)
+watch(() => mcpForm.host, (host) => {
+  if (host === '0.0.0.0' || host === '::') mcpForm.requireAuth = true
+})
 
 async function copy(text: string, label: string) {
   if (!text) { message.warning('内容为空'); return }
@@ -227,7 +225,8 @@ async function saveMcp() {
       ...(mcpForm.token ? { token: mcpForm.token } : {})
     })
     syncMcpForm()
-    message.success(res.running ? 'MCP 服务已启动' : (res.error ? `MCP 启动失败：${res.error}` : 'MCP 设置已保存'))
+    if (res.error) message.error(`MCP 启动失败：${res.error}`)
+    else message.success(res.running ? 'MCP 服务已启动' : 'MCP 设置已保存')
   } catch (e) { message.error(String(e)) } finally { mcpSaving.value = false }
 }
 async function regenerateToken() {
@@ -252,7 +251,10 @@ async function save() {
     form.apiKey = ''
     form.hasApiKey = !!store.settings?.hasApiKey
     message.success('设置已保存')
-  } catch (e) { message.error(String(e)) } finally { saving.value = false }
+  } finally { saving.value = false }
+}
+async function onSave() {
+  try { await save() } catch (e) { message.error(String(e)) }
 }
 async function test() {
   testing.value = true

@@ -6,11 +6,11 @@ import { createProject } from '../../src/shared/engine/world'
 import {
   reduceChanges, setChange, incChange, addChange, removeChange
 } from '../../src/shared/engine/reducer'
-import { canKnowEvent, buildPerception } from '../../src/shared/engine/selectors'
+import { canKnowEvent, knownEventsFor } from '../../src/shared/engine/selectors'
 import { executeDivine } from '../../src/shared/engine/divine'
 import { simulateYear } from '../../src/shared/engine/simulate'
 import {
-  canRewind, truncateEventsToYear, selectSnapshot, nextReroll,
+  canRewind, truncateEventsToYear, nextReroll,
   assertHistoryPreserved, budgetPause
 } from '../../src/shared/engine/timeline'
 import { WorldEventSchema } from '../../src/shared/schema'
@@ -134,7 +134,7 @@ async function runYears(opts: {
   )
 
   for (const y of opts.years) {
-    const rng = deriveYearRng(SEED, WORLD_ID, y, opts.rc, opts.salt)
+    const rng = deriveYearRng(SEED, y, opts.rc, opts.salt)
     const res = await simulateYear({
       worldId: WORLD_ID, year: y, state, events, config: opts.config, rng, idGen
     })
@@ -148,14 +148,14 @@ async function runYears(opts: {
 
 describe('确定性基础：RNG / 哈希 / ID', () => {
   it('相同种子产生相同随机序列，不同 rc/salt 派生不同种子', () => {
-    const a = new Rng(deriveYearSeed(SEED, WORLD_ID, 5, 0, ''))
-    const b = new Rng(deriveYearSeed(SEED, WORLD_ID, 5, 0, ''))
+    const a = new Rng(deriveYearSeed(SEED, 5, 0, ''))
+    const b = new Rng(deriveYearSeed(SEED, 5, 0, ''))
     const seqA = [a.next(), a.next(), a.int(1, 100), a.chance(0.5)]
     const seqB = [b.next(), b.next(), b.int(1, 100), b.chance(0.5)]
     expect(seqA).toEqual(seqB)
 
-    const s0 = deriveYearSeed(SEED, WORLD_ID, 6, 0, '')
-    const s1 = deriveYearSeed(SEED, WORLD_ID, 6, 1, 'newsalt')
+    const s0 = deriveYearSeed(SEED, 6, 0, '')
+    const s1 = deriveYearSeed(SEED, 6, 1, 'newsalt')
     expect(s0).not.toBe(s1)
   })
 
@@ -221,6 +221,24 @@ describe('状态归约器：引擎校验', () => {
     const missing = reduceChanges(project.state!, [setChange('characters.c_999.state.alive', false)])
     expect(missing.rejected.length).toBeGreaterThan(0)
   })
+
+  it('被拒变更与幂等 remove 不会创建缺失的中间对象污染状态', () => {
+    const { project } = newProject()
+    const before = JSON.stringify(project.state!)
+    const badInc = reduceChanges(project.state!, [
+      incChange('characters.c_1.relations.c_999.affinity', Number.NaN, '非法增量')
+    ])
+    expect(badInc.rejected).toHaveLength(1)
+    expect(badInc.state.characters.find((c) => c.id === 'c_1')!.relations.c_999).toBeUndefined()
+    expect(JSON.stringify(badInc.state)).toBe(before)
+
+    const idempotentRemove = reduceChanges(project.state!, [
+      removeChange('characters.c_1.relations.c_999.affinity')
+    ])
+    expect(idempotentRemove.rejected).toHaveLength(0)
+    expect(idempotentRemove.state.characters.find((c) => c.id === 'c_1')!.relations.c_999).toBeUndefined()
+    expect(JSON.stringify(idempotentRemove.state)).toBe(before)
+  })
 })
 
 describe('认知边界与可见性', () => {
@@ -251,11 +269,11 @@ describe('认知边界与可见性', () => {
     expect(canKnowEvent(c3, factionEvent, state)).toBe(true)
     expect(canKnowEvent(c1, factionEvent, state)).toBe(false)
 
-    // 感知上下文不包含未知事件
-    const perc = buildPerception(c1, state, [privateEvent, publicEvent], { year: S })
-    const ids = perc.recentEvents.map((e) => e.id)
+    // 角色可见事件集合不包含越界事件
+    const ids = knownEventsFor(c1, [privateEvent, publicEvent, factionEvent], state).map((e) => e.id)
     expect(ids).toContain('e_pub')
     expect(ids).not.toContain('e_priv')
+    expect(ids).not.toContain('e_fac')
   })
 })
 
@@ -355,7 +373,7 @@ describe('年度模拟与时间轴回退不变式（AC-2 / AC-3）', () => {
     const snaps = Object.values(first.snapshots).map((s, idx) => ({
       year: S + idx, eventCursor: s.eventCursor, rngState: s.rngState, stateHash: s.stateHash, state: s.state
     }))
-    expect(selectSnapshot(snaps, targetYear)?.year).toBe(targetYear)
+    expect(snaps.find((s) => s.year === targetYear)?.year).toBe(targetYear)
     const reroll = nextReroll(config, 'new-salt')
     expect(reroll.rerollCount).toBe(1)
     expect(reroll.rerollSalt).toBe('new-salt')
@@ -380,13 +398,9 @@ describe('年度模拟与时间轴回退不变式（AC-2 / AC-3）', () => {
     expect(invariant.errors).toEqual([])
     expect(invariant.ok).toBe(true)
 
-    // 重演后时间轴无空洞：事件年份连续覆盖到 frontier
-    const years = new Set(second.events.map((e) => e.year))
-    for (let y = S; y <= frontier; y++) {
-      // 每年至少尝试模拟；事件可能为空年，但快照/前沿推进由编排层保证。这里校验已产生事件的年份不越界。
-      for (const ey of years) expect(ey).toBeGreaterThanOrEqual(S)
-    }
-    expect(second.state).toBeTruthy()
+    // 重演范围严格落在回退点之后到原前沿之间，且确实产生新事件
+    expect(second.events.some((e) => e.year > targetYear)).toBe(true)
+    expect(second.events.every((e) => e.year <= frontier)).toBe(true)
   }, 60_000)
 
   it('预算硬上限触发暂停判定（AC-7）', () => {
@@ -399,5 +413,32 @@ describe('年度模拟与时间轴回退不变式（AC-2 / AC-3）', () => {
       tokensThisYear: 100, totalTokens: 200, perYearLimit: 200_000, totalLimit: 5_000_000, hardStop: true
     })
     expect(noPause.pause).toBe(false)
+  })
+
+  it('模型 attack 意图使同门碰撞强制敌对，但胜负仍由引擎战力裁定', async () => {
+    const { project, config } = newProject()
+    const baseline = await simulateYear({
+      worldId: WORLD_ID, year: S + 1, state: project.state!, events: [], config,
+      rng: deriveYearRng(SEED, S + 1, 0, 'clash')
+    })
+    expect(baseline.events.some((e) => e.type === 'conflict' || e.type === 'death')).toBe(false)
+
+    const withModel = await simulateYear({
+      worldId: WORLD_ID, year: S + 1, state: project.state!, events: [], config,
+      rng: deriveYearRng(SEED, S + 1, 0, 'clash'),
+      model: {
+        decideActions: () => Promise.resolve({
+          proposals: [{ characterId: 'c_1', action: 'attack', targetCharacterId: 'c_2', text: '质问师妹' }],
+          tokens: 12
+        })
+      }
+    })
+    const clash = withModel.events.find((e) => e.type === 'conflict' || e.type === 'death')
+    expect(clash).toBeTruthy()
+    expect(clash!.participantIds).toEqual(expect.arrayContaining(['c_1', 'c_2']))
+    // c_1 为金丹（realmIndex 2）、c_2 为筑基（realmIndex 1），引擎裁定 c_1 胜出，模型无权指定胜负
+    const loserId = clash!.effects.find((ef) => ef.path.endsWith('.state.injury'))?.path.split('.')[1]
+    expect(loserId).toBe('c_2')
+    expect(withModel.tokensUsed).toBeGreaterThanOrEqual(12)
   })
 })

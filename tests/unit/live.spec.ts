@@ -27,7 +27,7 @@ function fixture() {
     profile: { age: 30 }, personality: ['沉稳'], goals: [{ text: '精进修为', priority: 1 }],
     abilities: { realmIndex: 0, skills: [] }, inventoryItemIds: [], relations: {},
     state: { alive: true, tags: [] }, memory: { knownEventIds: [], privateNotes: [], summary: '' },
-    agent: { enabled: true, importance: 'normal' }, locationRegionId: region
+    agent: { enabled: true, importance: 'normal' }, lineage: { parentIds: [], childIds: [], generation: 1 }, locationRegionId: region
   })
   const project = createProject({
     id: 'w_live', name: '实时测试', setting,
@@ -112,6 +112,24 @@ describe('上帝视角实时引擎', () => {
     }
     expect(usedModel).toBe(true)
     expect(state.characters).toHaveLength(2)
+  })
+
+  it('活动与事件时间戳取当前子步精确世界分钟，而非步首时钟', async () => {
+    const project = fixture()
+    const rng = new Rng('timestamps')
+    const init = initLiveState({
+      worldId: project.id, state: project.state!, startYear: S,
+      speed: 60, eventSequence: 0, rng
+    })
+    const before = init.live.clock.totalMinutes
+    const res = await advanceLive({
+      live: init.live, state: init.state, worldId: project.id, deltaMinutes: 60, rng
+    })
+    expect(init.live.clock.totalMinutes).toBe(before + 60)
+    const expectedDate = init.live.clock.dateLabel
+    expect(res.activities.length).toBeGreaterThan(0)
+    expect(res.activities.every((a) => a.dateLabel === expectedDate)).toBe(true)
+    expect(res.events.every((e) => e.dateLabel === expectedDate)).toBe(true)
   })
 
   it('推进到年份边界时停在边界并上报待结算年份', async () => {

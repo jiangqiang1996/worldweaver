@@ -22,6 +22,10 @@
       </div>
     </header>
 
+    <n-alert v-if="store.lastError" type="error" closable style="margin: 8px 12px 0" @close="store.lastError = ''">
+      {{ store.lastError }}
+    </n-alert>
+
     <div class="wb-body">
       <!-- 左栏：档案索引 -->
       <aside class="wb-left">
@@ -92,7 +96,7 @@
 
           <div v-if="viewYear < bundle.project.frontier" class="lookback-bar ww-between">
             <span>历史回看：第 {{ viewYear }} 年末的只读快照，不会更改当前世界线。</span>
-            <n-button size="tiny" quaternary @click="viewYear = bundle.project.frontier">回到前沿</n-button>
+            <n-button size="tiny" quaternary @click="setViewYear(bundle.project.frontier)">回到前沿</n-button>
           </div>
 
           <div class="ww-scroll" style="flex: 1">
@@ -134,7 +138,7 @@
                         <span class="sep">·</span><span>{{ regionName(e.regionId) }}</span>
                       </template>
                     </div>
-                    <div v-if="expandedIds.has(e.id) || selectedEventId === e.id" class="story-card-narrative">{{ e.narrative }}</div>
+                    <div v-if="selectedEventId === e.id" class="story-card-narrative">{{ e.narrative }}</div>
                   </div>
                 </template>
                 <div v-if="!groupedEvents.length" class="ww-muted" style="padding: 60px 0; text-align: center">
@@ -175,6 +179,11 @@
                 </div>
                 <div v-if="!worldChangeEvents.length" class="ww-muted" style="padding: 60px 0; text-align: center">尚无世界格局变迁</div>
               </template>
+              <div v-if="hasMoreEvents" class="ww-row" style="justify-content: center; padding: 16px 0">
+                <n-button size="small" quaternary @click="visibleLimit += 200">
+                  加载更多（剩余 {{ filteredAll.length - filteredEvents.length }} 条）
+                </n-button>
+              </div>
             </div>
 
             <!-- 档案与记录 -->
@@ -221,7 +230,8 @@
 
               <template v-else>
                 <input v-if="archiveList.length > 6" v-model="archiveSearch" class="timeline-input" style="width: 220px; text-align: left; margin-bottom: 10px" placeholder="筛选条目" />
-                <div v-for="item in filteredArchive" :key="item.id" class="archive-row" @click="selectedEntity = item">
+                <div v-for="item in filteredArchive" :key="item.id" class="archive-row"
+                  :class="{ dead: item.dead }" @click="selectedEntity = item">
                   <div>
                     <div class="archive-name">
                       {{ item.name }}
@@ -229,7 +239,7 @@
                     </div>
                     <div class="archive-sub">{{ item.subtitle }}</div>
                   </div>
-                  <span class="ww-muted" style="font-size: 11.5px">详情</span>
+                  <span class="ww-muted" style="font-size: 11.5px">{{ item.dead ? '已故 · 不可编辑' : '详情 / 编辑' }}</span>
                 </div>
                 <div v-if="!filteredArchive.length" class="ww-muted" style="padding: 40px 0; text-align: center">暂无条目</div>
               </template>
@@ -267,9 +277,15 @@
         </div>
 
         <div v-else-if="selectedEntity">
-          <div class="inspector-title">{{ selectedEntity.name }}</div>
+          <div class="ww-between">
+            <div class="inspector-title">{{ selectedEntity.name }}</div>
+            <n-button v-if="canEditSelectedCharacter" size="tiny" type="primary" quaternary @click="openCharacterEdit">编辑角色</n-button>
+          </div>
           <span v-if="selectedEntity.status" class="ww-pill" :class="statusPillClass(selectedEntity.status)">{{ statusLabel(selectedEntity.status) }}</span>
           <div class="ww-muted" style="font-size: 11.5px; margin: 8px 0">{{ selectedEntity.subtitle }}</div>
+          <div v-if="selectedEntity.dead" class="ww-muted" style="font-size: 11.5px; margin-bottom: 8px; color: var(--ww-danger)">
+            该角色已故，档案已锁定，不可编辑。
+          </div>
           <div class="inspector-body" style="font-size: 13px">{{ selectedEntity.description }}</div>
           <div v-if="selectedEntity.extra" class="diff-line" style="margin-top: 10px; white-space: pre-wrap">{{ selectedEntity.extra }}</div>
           <div class="inspector-label">相关记事</div>
@@ -297,8 +313,8 @@
         :view-year="viewYear"
         :events="bundle.events"
         :disabled="store.isRunning"
-        @view="viewYear = $event"
-        @fast-forward="onTimelineCommit"
+        @view="setViewYear($event)"
+        @rewind="onTimelineRewind"
       />
       <div class="divine-wrap">
         <div class="divine-label">
@@ -338,19 +354,60 @@
       <CodeMirrorEditor v-model="exportText" language="markdown" style="height: 420px" />
       <template #footer>
         <div class="ww-row" style="justify-content: flex-end">
-          <n-button size="small" @click="copyExport">复制到剪贴板</n-button>
-          <n-button size="small" type="primary" @click="downloadExport">下载 .md</n-button>
+          <n-button size="small" :disabled="exportLoading" @click="copyExport">复制到剪贴板</n-button>
+          <n-button size="small" type="primary" :disabled="exportLoading" @click="downloadExport">下载 .md</n-button>
+        </div>
+      </template>
+    </n-modal>
+
+    <!-- 在世角色编辑弹窗 -->
+    <n-modal v-model:show="showCharacterEdit" preset="card" title="编辑角色档案" style="width: 620px; max-width: 92vw">
+      <div v-if="characterEdit" class="wizard-grid">
+        <n-form-item label="姓名"><n-input v-model:value="characterEdit.name" size="small" /></n-form-item>
+        <n-form-item label="身份"><n-input v-model:value="characterEdit.identity" size="small" /></n-form-item>
+        <n-form-item label="Agent 温度" description="0–2；留空继承全局模型温度">
+          <n-input-number v-model:value="characterEdit.temperature" size="small" :min="0" :max="2" :step="0.1"
+            clearable placeholder="继承全局" style="width: 100%" />
+        </n-form-item>
+        <n-form-item label="Agent 重要度">
+          <n-select v-model:value="characterEdit.importance" size="small" :options="importanceOptions" />
+        </n-form-item>
+        <n-form-item label="启用自主行动">
+          <n-switch v-model:value="characterEdit.enabled" />
+        </n-form-item>
+        <n-form-item label="寿元（岁）" description="留空则继承当前境界设定">
+          <n-input-number v-model:value="characterEdit.lifespanYears" size="small" :min="1" clearable
+            placeholder="继承境界" style="width: 100%" />
+        </n-form-item>
+        <n-form-item label="性格" style="grid-column: 1 / -1">
+          <n-input :value="characterEdit.personality" size="small"
+            @update:value="(v: string) => characterEdit && (characterEdit.personality = v)" placeholder="顿号分隔" />
+        </n-form-item>
+        <n-form-item label="目标" style="grid-column: 1 / -1">
+          <n-input :value="characterEdit.goals" size="small"
+            @update:value="(v: string) => characterEdit && (characterEdit.goals = v)" placeholder="顿号分隔" />
+        </n-form-item>
+      </div>
+      <template #footer>
+        <div class="ww-row" style="justify-content: flex-end; gap: 8px">
+          <n-button size="small" @click="showCharacterEdit = false">取消</n-button>
+          <n-button size="small" type="primary" :loading="savingCharacter" @click="saveCharacterEdit">保存角色</n-button>
         </div>
       </template>
     </n-modal>
   </div>
-  <div v-else class="ww-page" style="align-items: center; justify-content: center">
-    <n-spin size="large" />
+  <div v-else class="ww-page" style="align-items: center; justify-content: center; gap: 14px">
+    <template v-if="loadError">
+      <n-alert type="error" :title="loadError" style="max-width: 520px" />
+      <n-button size="small" @click="loadCurrent">重试打开世界</n-button>
+      <n-button size="small" quaternary @click="router.push('/')">返回世界库</n-button>
+    </template>
+    <n-spin v-else size="large" />
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useMessage } from 'naive-ui'
 import TimelineBar from '../components/TimelineBar.vue'
@@ -373,19 +430,44 @@ const minImportance = ref(1)
 const onlyDivine = ref(false)
 const archiveSearch = ref('')
 const viewYear = ref(0)
+/** 是否跟随前沿：仅当用户主动点选历史回看时才脱离前沿，推演过程中自动跟随最新年份。 */
+const followingFrontier = ref(true)
+function setViewYear(y: number) {
+  followingFrontier.value = y >= (bundle.value?.project.frontier ?? 0)
+  viewYear.value = y
+}
 const historyState = ref<WorldState | null>(null)
 const selectedEvent = ref<WorldEvent | null>(null)
 const selectedEventId = ref<string | null>(null)
 const selectedEntity = ref<ArchiveEntry | null>(null)
-const expandedIds = ref(new Set<string>())
 const divineText = ref('')
 const sendingDivine = ref(false)
 const showRewindConfirm = ref(false)
 const pendingRewindYear = ref(0)
 const rerollAfterRewind = ref(false)
 const showExportModal = ref(false)
+const showCharacterEdit = ref(false)
+const savingCharacter = ref(false)
+const characterEdit = ref<{
+  name: string
+  identity: string
+  personality: string
+  goals: string
+  temperature: number | null
+  importance: 'major' | 'normal' | 'minor'
+  enabled: boolean
+  lifespanYears: number | null
+} | null>(null)
+const importanceOptions = [
+  { label: '核心 major', value: 'major' },
+  { label: '重要 normal', value: 'normal' },
+  { label: '背景 minor', value: 'minor' }
+]
+const exportLoading = ref(false)
 const exportText = ref('')
 const exportTitle = ref('')
+const loadError = ref('')
+let snapshotSeq = 0
 
 interface ArchiveEntry {
   id: string
@@ -395,6 +477,7 @@ interface ArchiveEntry {
   status?: string
   extra?: string
   kind: string
+  dead?: boolean
 }
 
 const bundle = computed(() => store.bundle)
@@ -411,30 +494,71 @@ const importanceFilterOptions = [
 ]
 
 watch(() => store.frontier, (f) => {
-  if (viewYear.value === 0 || viewYear.value > f) viewYear.value = f
+  if (followingFrontier.value || viewYear.value === 0 || viewYear.value > f) {
+    followingFrontier.value = true
+    viewYear.value = f
+  }
   if (viewYear.value === f) historyState.value = null
 })
 watch(viewYear, async (y) => {
-  if (!bundle.value) return
-  if (y >= bundle.value.project.frontier) { historyState.value = null; return }
+  const id = bundle.value?.project.id
+  if (!id) return
+  const seq = ++snapshotSeq
+  if (y >= bundle.value!.project.frontier) { historyState.value = null; return }
   try {
-    const snap = await api.worlds.snapshot(bundle.value.project.id, y)
-    historyState.value = snap.state
-  } catch (e) { message.error(String(e)) }
+    const snap = await api.worlds.snapshot(id, y)
+    if (seq === snapshotSeq && id === currentWorldId.value) historyState.value = snap.state
+  } catch (e) {
+    if (seq === snapshotSeq) { historyState.value = null; message.error(String(e)) }
+  }
 })
 
-onMounted(() => {
-  void store.openWorld(props.id).then(() => {
-    viewYear.value = store.frontier
-    void store.loadLiveView(props.id)
-  })
-})
-watch(() => props.id, (id) => {
-  void store.openWorld(id).then(() => {
-    viewYear.value = store.frontier
-    void store.loadLiveView(id)
-  })
-})
+const currentWorldId = computed(() => bundle.value?.project.id ?? '')
+
+function resetView() {
+  snapshotSeq += 1
+  followingFrontier.value = true
+  viewYear.value = 0
+  historyState.value = null
+  selectedEvent.value = null
+  selectedEventId.value = null
+  selectedEntity.value = null
+  search.value = ''
+  archiveSearch.value = ''
+  minImportance.value = 1
+  onlyDivine.value = false
+  visibleLimit.value = 200
+  divineText.value = ''
+  showRewindConfirm.value = false
+  showExportModal.value = false
+  loadError.value = ''
+}
+
+async function loadCurrent() {
+  loadError.value = ''
+  resetView()
+  try {
+    const b = await store.openWorld(props.id)
+    if (!b) return
+    setViewYear(store.frontier)
+    await store.loadLiveView(props.id)
+  } catch (e) {
+    loadError.value = e instanceof Error ? e.message : String(e)
+  }
+}
+
+onMounted(() => { void loadCurrent() })
+watch(() => props.id, () => { void loadCurrent() })
+
+function onKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape') {
+    if (showExportModal.value) showExportModal.value = false
+    else if (showRewindConfirm.value) showRewindConfirm.value = false
+    else { selectedEvent.value = null; selectedEventId.value = null; selectedEntity.value = null }
+  }
+}
+onMounted(() => window.addEventListener('keydown', onKeydown))
+onUnmounted(() => window.removeEventListener('keydown', onKeydown))
 
 function openCenter(tab: 'story' | 'chronicle' | 'changes') {
   centerTab.value = tab
@@ -454,7 +578,9 @@ async function onLiveSpeed(speed: number) {
   try { await store.setLiveSpeed(props.id, speed) } catch (e) { message.error(String(e)) }
 }
 
-const filteredEvents = computed(() => {
+const visibleLimit = ref(200)
+watch([search, minImportance, onlyDivine, centerTab, viewYear], () => { visibleLimit.value = 200 })
+const filteredAll = computed(() => {
   const all = bundle.value?.events ?? []
   return all
     .filter(e => e.year <= viewYear.value)
@@ -463,6 +589,8 @@ const filteredEvents = computed(() => {
     .filter(e => !search.value || e.title.includes(search.value) || e.narrative.includes(search.value) || e.summary.includes(search.value))
     .sort((a, b) => a.year - b.year || a.sequence - b.sequence)
 })
+const filteredEvents = computed(() => filteredAll.value.slice(0, visibleLimit.value))
+const hasMoreEvents = computed(() => filteredAll.value.length > visibleLimit.value)
 const groupedEvents = computed(() => {
   const groups: Array<{ year: number; events: WorldEvent[] }> = []
   for (const e of filteredEvents.value) {
@@ -481,7 +609,7 @@ const archiveList = computed<ArchiveEntry[]>(() => {
   switch (activeNav.value) {
     case 'characters':
       return s.characters.map(c => ({
-        id: c.id, name: c.name, kind: 'character',
+        id: c.id, name: c.name, kind: 'character', dead: !c.state.alive,
         subtitle: [c.profile.gender, c.profile.age !== undefined ? `${c.profile.age}岁` : '', c.profile.identity].filter(Boolean).join(' · '),
         description: c.profile.background || c.definitionRaw || '无简介',
         status: c.state.alive ? 'alive' : 'dead',
@@ -489,10 +617,12 @@ const archiveList = computed<ArchiveEntry[]>(() => {
           `境界：${realmName(c, s)}`,
           `位置：${regionName(c.locationRegionId)}`,
           `势力：${factionName(c.affiliationId)}`,
+          `Agent 温度：${c.agent.temperature ?? '继承全局'}`,
+          `血脉：上代 ${c.lineage.parentIds.map(charName).join('、') || '—'} / 后代 ${c.lineage.childIds.map(charName).join('、') || '—'}`,
           `性格：${c.personality.join('、') || '—'}`,
           `目标：${c.goals.map(g => g.text).join('、') || '—'}`,
           `物品：${c.inventoryItemIds.map(id => s.items.find(i => i.id === id)?.name ?? id).join('、') || '—'}`,
-          `关系：${relationsList(c).map(r => `${charName(r.targetId)}(${r.affinity})`).join('、') || '—'}`
+          `相识：${relationsList(c).filter(r => r.met !== false).map(r => `${charName(r.targetId)}(${r.affinity})`).join('、') || '素昧平生'}`
         ].join('\n')
       }))
     case 'factions':
@@ -535,6 +665,55 @@ const navLabel = computed(() => ({
   regions: '区域志', divine: '神谕记录', debug: '调试面板', story: '编年故事', live: '实时舆图'
 }[activeNav.value]))
 const canReroll = computed(() => !!bundle.value && bundle.value.project.frontier > bundle.value.project.startYear && !store.isRunning)
+const canEditSelectedCharacter = computed(() =>
+  !!selectedEntity.value && selectedEntity.value.kind === 'character' && !selectedEntity.value.dead &&
+  !!bundle.value && viewYear.value >= bundle.value.project.frontier && !store.isRunning && !store.liveFrame?.running
+)
+
+function openCharacterEdit() {
+  const id = selectedEntity.value?.id
+  const ch = snapshotState.value.characters.find((c) => c.id === id)
+  if (!ch || !ch.state.alive) return
+  characterEdit.value = {
+    name: ch.name,
+    identity: ch.profile.identity ?? '',
+    personality: ch.personality.join('、'),
+    goals: ch.goals.map((g) => g.text).join('、'),
+    temperature: ch.agent.temperature ?? null,
+    importance: ch.agent.importance,
+    enabled: ch.agent.enabled,
+    lifespanYears: ch.state.lifespanYears ?? null
+  }
+  showCharacterEdit.value = true
+}
+async function saveCharacterEdit() {
+  const form = characterEdit.value
+  const id = selectedEntity.value?.id
+  if (!form || !id) return
+  if (!form.name.trim()) { message.warning('姓名不能为空'); return }
+  savingCharacter.value = true
+  try {
+    const updated = await store.updateCharacter(id, {
+      name: form.name.trim(),
+      profile: { identity: form.identity.trim() },
+      personality: form.personality.split(/[、,，]+/).map(s => s.trim()).filter(Boolean),
+      goals: form.goals.split(/[、,，]+/).map(s => s.trim()).filter(Boolean).map(text => ({ text, priority: 1 })),
+      agent: {
+        enabled: form.enabled,
+        importance: form.importance,
+        ...(form.temperature === null ? {} : { temperature: form.temperature })
+      },
+      ...(form.lifespanYears === null ? {} : { state: { lifespanYears: form.lifespanYears } })
+    })
+    if (updated) {
+      // 从最新状态重算检查器条目，避免身份/温度/血脉等附加信息停留在旧快照
+      const fresh = archiveList.value.find((a) => a.id === updated.id)
+      if (fresh) selectedEntity.value = fresh
+      message.success('角色档案已保存')
+    }
+    showCharacterEdit.value = false
+  } catch (e) { message.error(String(e)) } finally { savingCharacter.value = false }
+}
 
 function charName(id?: string) { return snapshotState.value.characters.find(c => c.id === id)?.name ?? id ?? '' }
 function factionName(id?: string) { return snapshotState.value.factions.find(f => f.id === id)?.name ?? id ?? '' }
@@ -556,7 +735,7 @@ function statusLabel(status?: string) {
 function eventTypeLabel(t: string) {
   return ({
     action: '行动', encounter: '相遇', dialogue: '对白', conflict: '冲突', breakthrough: '突破', acquire: '获取',
-    forge: '炼制', destroy: '毁灭', faction: '势力', death: '陨落', worldchange: '世界变迁',
+    forge: '炼制', destroy: '毁灭', faction: '势力', birth: '诞生', death: '陨落', worldchange: '世界变迁',
     divine: '神谕', summary: '阶段总结'
   } as Record<string, string>)[t] ?? t
 }
@@ -580,7 +759,6 @@ function selectEvent(e: WorldEvent) {
   selectedEvent.value = e
   selectedEventId.value = e.id
   selectedEntity.value = null
-  expandedIds.value = new Set([...expandedIds.value, e.id])
 }
 function jumpToEvent(id: string) {
   const e = bundle.value?.events.find(x => x.id === id)
@@ -594,21 +772,17 @@ async function stepYear() {
 async function runYears(n: number) {
   try { await store.advance(n) } catch (e) { message.error(String(e)) }
 }
-function onTimelineCommit(year: number) {
-  if (!bundle.value) return
-  if (year > bundle.value.project.frontier) {
-    void store.fastForward(year).catch(e => message.error(String(e)))
-  } else if (year < bundle.value.project.frontier) {
-    pendingRewindYear.value = year
-    rerollAfterRewind.value = false
-    showRewindConfirm.value = true
-  }
+function onTimelineRewind(year: number) {
+  if (!bundle.value || year >= bundle.value.project.frontier) return
+  pendingRewindYear.value = year
+  rerollAfterRewind.value = false
+  showRewindConfirm.value = true
 }
 async function executeRewind() {
   try {
     const res = await store.rewind(pendingRewindYear.value, rerollAfterRewind.value)
     if (!res) return
-    viewYear.value = res.frontier
+    setViewYear(res.frontier)
     message.success(`已回退至第 ${res.frontier} 年并重新采样`)
   } catch (e) { message.error(String(e)) }
 }
@@ -630,16 +804,22 @@ async function sendDivine() {
 }
 async function exportChronicle() {
   if (!bundle.value) return
-  exportTitle.value = '编年史导出（Markdown）'
-  exportText.value = await api.worlds.chronicle(bundle.value.project.id, { includeDivine: true })
-  showExportModal.value = true
+  exportLoading.value = true
+  try {
+    exportTitle.value = '编年史导出（Markdown）'
+    exportText.value = await api.worlds.chronicle(bundle.value.project.id, { includeDivine: true })
+    showExportModal.value = true
+  } catch (e) { message.error(String(e)) } finally { exportLoading.value = false }
 }
 async function openChapterModal() {
   if (!bundle.value) return
-  exportTitle.value = '章节初稿（只读生成，不改变模拟状态）'
-  const res = await api.worlds.chapter(bundle.value.project.id, bundle.value.project.startYear, bundle.value.project.frontier)
-  exportText.value = res.text
-  showExportModal.value = true
+  exportLoading.value = true
+  try {
+    exportTitle.value = '章节初稿（只读生成，不改变模拟状态）'
+    const res = await api.worlds.chapter(bundle.value.project.id, bundle.value.project.startYear, bundle.value.project.frontier)
+    exportText.value = res.text
+    showExportModal.value = true
+  } catch (e) { message.error(String(e)) } finally { exportLoading.value = false }
 }
 async function copyExport() {
   try { await navigator.clipboard.writeText(exportText.value); message.success('已复制') }

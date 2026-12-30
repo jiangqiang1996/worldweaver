@@ -145,6 +145,59 @@ describe('WorldWeaver 主进程集成（离线规则引擎）', () => {
     expect(recovered.events.every(e => e.year <= 103)).toBe(true)
   })
 
+  it('配置更新校验：禁止修改起始年与重演计数，并拒绝非法配置', async () => {
+    const b = await createSample()
+    const id = b.project.id
+    await expect(orch.updateConfig(id, { startYear: 101 })).rejects.toThrow('起始年份')
+    await expect(orch.updateConfig(id, { rerollCount: 3 })).rejects.toThrow('重演计数')
+    await expect(orch.updateConfig(id, { liveSpeed: -1 })).rejects.toThrow()
+    const updated = await orch.updateConfig(id, { liveSpeed: 120 })
+    expect(updated.liveSpeed).toBe(120)
+    expect((await orch.loadWorld(id)).project.config.liveSpeed).toBe(120)
+  })
+
+  it('世界清单角色数与严格世界包导入校验', async () => {
+    const b = await createSample()
+    const id = b.project.id
+    const list = await orch.listWorlds()
+    expect(list).toHaveLength(1)
+    expect(list[0].characterCount).toBe(3)
+
+    const bundle = await orch.exportWorld(id)
+    await expect(orch.importWorld({ ...bundle, schemaVersion: 999 })).rejects.toThrow('版本不受支持')
+    await expect(orch.importWorld({ ...bundle, project: { ...(bundle.project as Record<string, unknown>), id: 'w_bad_events' }, events: [{ id: 'bad' }] })).rejects.toThrow('events[0]')
+    await expect(orch.importWorld({ ...bundle, project: { ...(bundle.project as Record<string, unknown>), id: 'w_no_snap' }, snapshots: [] })).rejects.toThrow('缺少前沿')
+    const badHash = { ...bundle, project: { ...(bundle.project as Record<string, unknown>), id: 'w_bad_hash' } }
+    const frontierYear = (bundle.project as Record<string, unknown>).frontier
+    const snapshots = (bundle.snapshots as Array<Record<string, unknown>>).map((s) =>
+      s.year === frontierYear ? { ...s, stateHash: 'deadbeef' } : s
+    )
+    await expect(orch.importWorld({ ...badHash, snapshots })).rejects.toThrow('状态哈希不一致')
+    const imported = await orch.importWorld({ ...bundle, project: { ...(bundle.project as Record<string, unknown>), id: 'w_imported' } })
+    expect(imported).toBe('w_imported')
+    expect((await orch.loadWorld(imported)).state.characters).toHaveLength(3)
+  })
+
+  it('崩溃恢复清理完整未来日志行、未来神谕与未来快照', async () => {
+    const b = await createSample()
+    const id = b.project.id
+    await orch.fastForward(id, 103)
+    const atomic = await import('../../src/main/storage/atomic')
+    const projFile = join(root, 'worlds', id, 'project.json')
+    const meta = ProjectMetaSchema.parse(JSON.parse(await readFile(projFile, 'utf8')))
+    const lastEvent = JSON.parse((await readFile(join(root, 'worlds', id, 'events.jsonl'), 'utf8')).trim().split('\n').pop()!)
+    await appendFile(join(root, 'worlds', id, 'events.jsonl'), JSON.stringify({ ...lastEvent, id: 'evt_future', year: 104 }) + '\n', 'utf8')
+    await appendFile(join(root, 'worlds', id, 'divine.jsonl'), JSON.stringify({ id: 'cmd_future', rawText: '未来神谕', year: 104, createdAt: new Date().toISOString(), status: 'pending', eventIds: [] }) + '\n', 'utf8')
+    await atomic.writeJsonAtomic(projFile, { ...meta, frontier: 105 })
+    await atomic.writeJsonAtomic(join(root, 'worlds', id, 'snapshots', '104.json'), { year: 104, stateHash: 'deadbeef', state: {} })
+    const recovered = await orch.loadWorld(id)
+    expect(recovered.project.frontier).toBe(103)
+    expect(recovered.events.every(e => e.year <= 103)).toBe(true)
+    expect(recovered.commands.every(c => c.year <= 103)).toBe(true)
+    expect(recovered.snapshotYears).not.toContain(104)
+    expect(recovered.recoveryNote).toContain('未提交年份')
+  })
+
   it('上帝视角实时模拟：启动、调速、行动/对话落盘、暂停与回退协同', async () => {
     const b = await createSample()
     const id = b.project.id

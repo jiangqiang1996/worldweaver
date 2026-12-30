@@ -29,10 +29,16 @@ function isPlainContainer(node: unknown): node is Record<string, unknown> | unkn
   return node !== null && typeof node === 'object'
 }
 
+interface PendingCreation {
+  obj: Record<string, unknown>
+  key: string
+  value: Record<string, unknown>
+}
 interface NavOk {
   ok: true
   holder: unknown
   lastKey: string
+  creations: PendingCreation[]
 }
 interface NavErr {
   ok: false
@@ -41,13 +47,15 @@ interface NavErr {
 }
 
 /**
- * 沿路径导航到“最后一个键的持有者”。
+ * 沿路径导航到“最后一个键的持有者”，缺失的中间记录只规划不写入。
  * - 实体集合是数组，段为 id 时按 id 查找元素（找不到 => missingEntity 错误，不隐式创建）。
- * - 普通对象/记录缺失的中间键会创建为 {}（用于 relations 等记录的深层赋值）。
+ * - 普通对象/记录缺失的中间键规划为 {}（用于 relations 等记录的深层赋值），
+ *   仅当整条变更通过校验后才由调用方提交，避免被拒变更污染状态。
  */
 function navigateForWrite(root: unknown, segs: string[]): NavOk | NavErr {
   if (!isPlainContainer(root)) return { ok: false, error: '状态根不是对象' }
   let node: unknown = root
+  const creations: PendingCreation[] = []
 
   for (let i = 0; i < segs.length - 1; i++) {
     const seg = segs[i]
@@ -67,16 +75,18 @@ function navigateForWrite(root: unknown, segs: string[]): NavOk | NavErr {
     } else if (node && typeof node === 'object') {
       const obj = node as Record<string, unknown>
       if (obj[seg] === undefined || obj[seg] === null) {
-        // 中间记录/对象缺失：创建为空对象，便于深层 set（如 relations.<id>.affinity）
-        obj[seg] = {}
+        const created: Record<string, unknown> = {}
+        creations.push({ obj, key: seg, value: created })
+        node = created
+      } else {
+        node = obj[seg]
       }
-      node = obj[seg]
     } else {
       return { ok: false, error: `无法沿路径继续深入（${seg} 位于原始值上）` }
     }
   }
 
-  return { ok: true, holder: node, lastKey: segs[segs.length - 1] }
+  return { ok: true, holder: node, lastKey: segs[segs.length - 1], creations }
 }
 
 function isEntityArray(holder: unknown): holder is Array<Record<string, unknown>> {
@@ -95,11 +105,8 @@ function findEntityIndex(arr: unknown[], key: string): number {
   return arr.findIndex((el) => el && typeof el === 'object' && (el as { id?: string }).id === key)
 }
 
-/** 领域校验：境界上限等。神谕权威模式下跳过“上限/归属”类领域约束（但结构合法性仍强制）。 */
+/** 领域校验：境界上限等。神谕权威模式放行越级，但结构下限（非负有限数）始终强制。 */
 function domainError(draft: WorldState, segs: string[], op: string, value: unknown, authoritative: boolean): string | null {
-  if (authoritative) return null // 神谕可越过体系上限/归属，但不能写非法字段（结构校验在 applyOne）
-
-  // characters.<id>.abilities.realmIndex 的 set/inc 不得越过该体系境界序列
   if (
     segs[0] === 'characters' &&
     segs.length >= 4 &&
@@ -110,14 +117,15 @@ function domainError(draft: WorldState, segs: string[], op: string, value: unkno
     const charId = segs[1]
     const ch = draft.characters.find((c) => c.id === charId)
     if (!ch) return `角色不存在: ${charId}`
-    const psId = ch.abilities.powerSystemId
-    const ps = draft.powerSystems.find((p) => p.id === psId)
-    const maxRank = ps && ps.realms.length > 0 ? ps.realms.length - 1 : Number.MAX_SAFE_INTEGER
     let next = typeof ch.abilities.realmIndex === 'number' ? ch.abilities.realmIndex : 0
     if (op === 'set') next = Number(value)
     else next += Number(value)
     if (!Number.isFinite(next)) return '境界值必须是数字'
     if (next < 0) return '境界不能低于最低重'
+    if (authoritative) return null
+    const psId = ch.abilities.powerSystemId
+    const ps = draft.powerSystems.find((p) => p.id === psId)
+    const maxRank = ps && ps.realms.length > 0 ? ps.realms.length - 1 : Number.MAX_SAFE_INTEGER
     if (next > maxRank) return `境界越界：${next} 超过体系上限 ${maxRank}`
   }
   return null
@@ -139,13 +147,16 @@ export function applyOne(draft: WorldState, change: StateChange, authoritative =
 
   const nav = navigateForWrite(draft, segs)
   if (!nav.ok) return nav.error
-  const { holder, lastKey } = nav
+  const { holder, lastKey, creations } = nav
   if (!isPlainContainer(holder)) return '路径持有者不是对象/数组'
 
   // 领域校验（变更前）
   const dErr = domainError(draft, segs, change.op, change.value, authoritative)
   if (dErr) return dErr
 
+  const commitCreations = () => {
+    for (const c of creations) c.obj[c.key] = c.value
+  }
   const h = holder as Record<string, unknown>
 
   // 情况 1：holder 是实体集合数组，lastKey 是某个元素 id/下标 —— 针对整个元素 remove/replace
@@ -153,11 +164,13 @@ export function applyOne(draft: WorldState, change: StateChange, authoritative =
     const idx = findEntityIndex(holder, lastKey)
     if (idx < 0) return `数组中未找到元素: ${lastKey}`
     if (change.op === 'remove') {
+      commitCreations()
       holder.splice(idx, 1)
       return null
     }
     if (change.op === 'set') {
       if (change.value === undefined) return 'set 操作缺少 value'
+      commitCreations()
       holder[idx] = change.value
       return null
     }
@@ -169,6 +182,7 @@ export function applyOne(draft: WorldState, change: StateChange, authoritative =
   switch (change.op) {
     case 'set': {
       if (change.value === undefined) return 'set 操作缺少 value'
+      commitCreations()
       h[lastKey] = change.value
       return null
     }
@@ -177,6 +191,7 @@ export function applyOne(draft: WorldState, change: StateChange, authoritative =
       if (!Number.isFinite(delta)) return 'inc 的 value 必须是数字'
       const cur = typeof target === 'number' ? target : target === undefined ? 0 : Number(target)
       if (!Number.isFinite(cur)) return `无法对非数字执行 inc: ${path}`
+      commitCreations()
       h[lastKey] = cur + delta
       return null
     }
@@ -184,6 +199,7 @@ export function applyOne(draft: WorldState, change: StateChange, authoritative =
       if (Array.isArray(target)) {
         const arr = target as unknown[]
         const v = change.value
+        commitCreations()
         if (v && typeof v === 'object' && 'id' in (v as Record<string, unknown>)) {
           const id = (v as { id: string }).id
           const idx = arr.findIndex((el) => el && typeof el === 'object' && (el as { id?: string }).id === id)
@@ -195,6 +211,7 @@ export function applyOne(draft: WorldState, change: StateChange, authoritative =
         return null
       }
       if (target === undefined) {
+        commitCreations()
         // 字段尚不存在：初始化为数组（add 语义）
         h[lastKey] = Array.isArray(change.value) ? change.value : [change.value]
         return null
@@ -202,23 +219,18 @@ export function applyOne(draft: WorldState, change: StateChange, authoritative =
       return `add 目标不是数组: ${path}`
     }
     case 'remove': {
+      if (target === undefined) return null // 幂等：已不存在，不创建中间对象
+      commitCreations()
       if (Array.isArray(target)) {
         const v = change.value
-        const filtered = target.filter((el) => {
+        h[lastKey] = target.filter((el) => {
           if (el === v) return false
           if (v !== undefined && el && typeof el === 'object' && (el as { id?: string }).id === v) return false
           return true
         })
-        h[lastKey] = filtered
         return null
       }
-      if (target && typeof target === 'object') {
-        // 删除记录键 / 对象字段（如 relations.<targetId>）
-        delete h[lastKey]
-        return null
-      }
-      if (target === undefined) return null // 幂等：已不存在
-      // 原始值字段：直接删除
+      // 删除记录键 / 对象字段 / 原始值字段
       delete h[lastKey]
       return null
     }

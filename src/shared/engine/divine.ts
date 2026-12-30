@@ -36,6 +36,7 @@ interface Recognition {
   ruleText?: string
   realmName?: string
   newName?: string
+  newCategory?: 'pill' | 'manual' | 'artifact'
 }
 
 const DESTROY_RE = /(毁灭|摧毁|覆灭|灭门|灭掉|灭了|剿灭|攻灭|夷为平地|夷平|抹去|毁掉|毁了|踏平|血洗|夷灭)/
@@ -55,12 +56,41 @@ function matchEntities<T extends { id: string; name: string }>(text: string, lis
   return sorted.filter((e) => e.name && e.name.length >= 2 && text.includes(e.name))
 }
 
+/** 从「……出现/赐下 [一座/一件] [名为X的] <名词>」中抽取新实体名，剔除动词与量词。 */
 function extractName(text: string, nounRe: RegExp): string | undefined {
-  const m = new RegExp(`([\\u4e00-\\u9fa5]{2,12}?${nounRe.source})`).exec(text)
-  if (!m) return undefined
-  let name = m[1]
-  name = name.replace(/^(出现|降临|升起|浮现|矗立|形成|诞生|出世|赐下|赐予|赐|了|一座|一个|一片|那座|那个|一件|一柄|一枚|一卷)+/, '')
-  return name.trim() || undefined
+  const clauses = text.split(/[，,。；;、！!？?\s]+/).filter(Boolean)
+  for (const clause of clauses) {
+    const verb = CREATE_VERB_RE.exec(clause)
+    if (!verb || !nounRe.test(clause)) continue
+    const after = clause.slice(verb.index + verb[0].length)
+
+    const named = /(?:名为|叫作|名叫|叫)\s*([\u4e00-\u9fa5A-Za-z0-9]{2,14})/.exec(after)
+    if (named) {
+      // 「名为玄溟的神秘古城」→ 玄溟；「名为幽冥古城」→ 幽冥。
+      // 优先按「的」截断，避免名称本身含名词字（如「太虚剑诀」中的「剑」）被误切。
+      const withDe = /^([^的]{2,14})的/.exec(named[1])
+      const clean = withDe
+        ? withDe[1].trim()
+        : named[1].split(new RegExp(`${nounRe.source}.*$`))[0].trim()
+      if (clean.length >= 2) return clean
+    }
+
+    const m = new RegExp(`([\\u4e00-\\u9fa5A-Za-z0-9]{1,12}?${nounRe.source})`).exec(after)
+    if (!m) continue
+    const clean = m[1]
+      .replace(/^(?:一座|一个|一片|一件|一柄|一枚|一卷|一尊|那座|那个|了|的)+/, '')
+      .replace(/的$/, '')
+      .trim()
+    if (clean.length >= 2) return clean
+  }
+  return undefined
+}
+
+/** 宝物类别由指令名词与名称共同推断，避免「名为回春的丹药」被误判为法器。 */
+function inferItemCategory(text: string, name: string): 'pill' | 'manual' | 'artifact' {
+  if (/丹/.test(text) || /丹/.test(name)) return 'pill'
+  if (/(功法|秘籍|剑诀|经|卷|书)/.test(text) || /(功|卷|书|经)/.test(name)) return 'manual'
+  return 'artifact'
 }
 
 /** 识别神谕意图并解析目标实体（不产生状态变更）。 */
@@ -140,12 +170,13 @@ export function recognizeDivine(text: string, state: WorldState): Recognition {
   // 4) 创造宝物 / 丹药 / 功法
   if (CREATE_VERB_RE.test(text) && ITEM_NOUN.test(text) && items.length === 0) {
     const newName = extractName(text, ITEM_NOUN) ?? '神谕至宝'
-    const category = /丹/.test(newName) ? 'pill' : /(功|卷|书|经)/.test(newName) ? 'manual' : 'artifact'
+    const category = inferItemCategory(text, newName)
     return {
       ...base,
       action: 'create_item',
       kind: 'item',
       newName,
+      newCategory: category,
       interpretation: `神谕赐宝：「${newName}」(${category}) 降临世间，等待有缘者得之。`,
       eventTitle: `神谕·${newName}出世`,
       eventNarrative: `${text}\n\n神谕赐下造化，${newName} 携无上威能现世，落入世界的因果长河。`
@@ -168,7 +199,7 @@ export function recognizeDivine(text: string, state: WorldState): Recognition {
   return {
     ...base,
     action: 'unknown',
-    kind: 'guidance',
+    kind: 'fact',
     interpretation: '未能将该指令解析为可执行的结构化世界变更。',
     eventTitle: '',
     eventNarrative: ''
@@ -305,11 +336,10 @@ export function buildDivineChanges(
 
     case 'create_item': {
       const id = idGen('item')
-      const category = /丹/.test(rec.newName ?? '') ? 'pill' : /(功|卷|书|经)/.test(rec.newName ?? '') ? 'manual' : 'artifact'
       const item: Item = {
         id,
         name: rec.newName ?? '神谕至宝',
-        category,
+        category: rec.newCategory ?? 'artifact',
         rarity: '神赐',
         description: '由神谕赐下的宝物。',
         ability: '蕴含神谕之力',

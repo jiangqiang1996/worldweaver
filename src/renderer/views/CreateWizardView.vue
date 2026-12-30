@@ -180,6 +180,10 @@
               <n-form-item label="初始位置">
                 <n-select v-model:value="c.locationRegionId" size="small" clearable :options="regionOptions" />
               </n-form-item>
+              <n-form-item label="Agent 温度" description="0–2；留空继承全局模型温度">
+                <n-input-number v-model:value="c.agent.temperature" size="small" :min="0" :max="2" :step="0.1"
+                  clearable placeholder="继承全局" style="width: 100%" />
+              </n-form-item>
             </div>
           </n-card>
           <n-button size="small" dashed block @click="addManualCharacter">+ 手动添加角色</n-button>
@@ -200,9 +204,6 @@
           </n-form-item>
           <n-form-item label="总 Token 预算">
             <n-input-number v-model:value="config.totalTokens" :min="1000" :step="100000" style="width: 100%" />
-          </n-form-item>
-          <n-form-item label="并发数">
-            <n-input-number v-model:value="config.concurrency" :min="1" :max="16" style="width: 100%" />
           </n-form-item>
           <n-form-item label="回退默认行为">
             <n-select v-model:value="config.rerollBehavior" :options="rerollOptions" />
@@ -235,7 +236,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useMessage } from 'naive-ui'
 import CodeMirrorEditor from '../components/CodeMirrorEditor.vue'
@@ -279,7 +280,6 @@ const config = reactive({
   evolutionIntensity: 'balanced' as 'conservative' | 'balanced' | 'radical',
   perYearTokens: 200000,
   totalTokens: 5000000,
-  concurrency: 4,
   rerollBehavior: 'stay' as 'stay' | 'rerollToFrontier',
   majorEvent: true,
   characterDeath: true,
@@ -325,27 +325,37 @@ function loadSample() {
 }
 loadSample()
 
+function checkSettingJson(text: string): { data?: WorldSetting; errors: string[] } {
+  try {
+    const parsed = WorldSettingSchema.safeParse(JSON.parse(text))
+    return parsed.success
+      ? { data: parsed.data, errors: [] }
+      : { errors: parsed.error.issues.map(i => `${i.path.join('.') || '<root>'}: ${i.message}`) }
+  } catch (e) {
+    return { errors: [e instanceof Error ? e.message : String(e)] }
+  }
+}
+
 watch(settingMode, (mode) => {
   if (mode === 'json') settingJson.value = JSON.stringify(setting, null, 2)
+  else if (settingJson.value && !applySettingJson(false)) settingMode.value = 'json'
 })
-watch([name, startYear, eraName, tone], () => { /* 基本信息独立保存，进入设定时同步 */ })
+watch(settingJson, (text) => {
+  if (settingMode.value === 'json') settingErrors.value = checkSettingJson(text).errors
+})
+
+function applySettingJson(notifySuccess: boolean): boolean {
+  const { data, errors } = checkSettingJson(settingJson.value)
+  settingErrors.value = errors
+  if (!data) return false
+  Object.assign(setting, data)
+  syncFromSetting()
+  if (notifySuccess) message.success('设定校验通过')
+  return true
+}
 
 function parseSettingJson() {
-  try {
-    const value = JSON.parse(settingJson.value)
-    const parsed = WorldSettingSchema.safeParse(value)
-    if (!parsed.success) {
-      settingErrors.value = parsed.error.issues.map(i => `${i.path.join('.') || '<root>'}: ${i.message}`)
-      return
-    }
-    Object.assign(setting, parsed.data)
-    syncFromSetting()
-    settingErrors.value = []
-    settingMode.value = 'structured'
-    message.success('设定校验通过')
-  } catch (e) {
-    settingErrors.value = [e instanceof Error ? e.message : String(e)]
-  }
+  if (applySettingJson(true)) settingMode.value = 'structured'
 }
 
 function nextId(prefix: string, list: Array<{ id: string }>) {
@@ -393,13 +403,26 @@ function addManualCharacter() {
   })
 }
 
-async function nextStep() {
+function validateBasics(): boolean {
+  if (!name.value.trim()) { message.warning('请填写世界名称'); return false }
+  if (!Number.isInteger(startYear.value) || startYear.value < 1 || startYear.value > 99999) {
+    message.warning('起始年份须为 1–99999 的整数'); return false
+  }
+  return true
+}
+
+function nextStep() {
   if (step.value === 0) {
+    if (!validateBasics()) return
     syncToSetting()
     const parsed = WorldSettingSchema.safeParse(setting)
     if (!parsed.success) { message.error(parsed.error.issues[0]?.message ?? '设定校验失败'); return }
   }
   if (step.value === 1) {
+    if (settingMode.value === 'json' && !applySettingJson(false)) {
+      message.error(settingErrors.value[0] ?? '设定校验失败')
+      return
+    }
     const parsed = WorldSettingSchema.safeParse(setting)
     if (!parsed.success) { message.error(parsed.error.issues[0]?.message ?? '设定校验失败'); return }
     if (!setting.regions.length) { message.warning('至少需要 1 个区域'); return }
@@ -408,6 +431,7 @@ async function nextStep() {
 }
 
 async function create() {
+  if (!validateBasics()) { step.value = 0; return }
   if (!parsedCharacters.value.length) {
     message.warning('请先在「角色定义」步骤解析或添加角色')
     step.value = 2
@@ -429,7 +453,6 @@ async function create() {
         seed: config.seed,
         evolutionIntensity: config.evolutionIntensity,
         budgets: { perYearTokens: config.perYearTokens, totalTokens: config.totalTokens, hardStop: true },
-        concurrency: config.concurrency,
         narrativeStyle: narrativeStyle.value,
         rerollBehavior: config.rerollBehavior,
         autoPause: {
@@ -445,4 +468,14 @@ async function create() {
     await router.push(`/world/${b.project.id}`)
   } catch (e) { message.error(String(e)) } finally { creating.value = false }
 }
+
+function onKeydown(e: KeyboardEvent) {
+  if (e.ctrlKey && e.key === 'Enter') {
+    e.preventDefault()
+    if (step.value < 3) nextStep()
+    else if (!creating.value) void create()
+  }
+}
+onMounted(() => window.addEventListener('keydown', onKeydown))
+onUnmounted(() => window.removeEventListener('keydown', onKeydown))
 </script>
