@@ -11,8 +11,9 @@ permissions:
   contents: read
 
 concurrency:
-  # main 推送串行；Tag 发布使用独立组，避免正式版被主干构建长时间排队阻塞
-  group: release-${{ github.ref }}
+  # 全局串行：main 推送与 Tag 正式版不并发，避免多个 run 同时争抢 macOS hosted runner
+  # （并发时曾出现 "The job was not acquired by Runner of type hosted" 导致正式版缺 mac 产物）
+  group: release
   cancel-in-progress: false
 
 jobs:
