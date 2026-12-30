@@ -9,8 +9,9 @@
 // 无签名策略：不配置任何代码签名证书，macOS 仅 ad-hoc 重签（identity=-）以保证修改 app 包后可正常运行。
 // 全程输出 tee 到 logs/dist-<时间戳>.log（日志落盘，出问题凭日志定位）。
 import { spawn } from 'node:child_process'
+import { createRequire } from 'node:module'
 import { createWriteStream, existsSync, readFileSync } from 'node:fs'
-import { mkdir } from 'node:fs/promises'
+import { mkdir, readdir, stat } from 'node:fs/promises'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import process from 'node:process'
@@ -186,6 +187,51 @@ function run(label, script, scriptArgs) {
   })
 }
 
+// ---------- 打包后运行时依赖审计（fail-closed） ----------
+// electron-builder 只收集 dependencies，不收集 peerDependencies；dsh/cordis 体系通过 peer
+// 依赖运行时导入 @deepseek-ai/dsh-error 等包。开发机 node_modules 向上查找会掩盖缺失，
+// 但安装到用户机器或便携版解压到临时目录后会直接 ERR_MODULE_NOT_FOUND。此处逐包核对 asar。
+const require = createRequire(import.meta.url)
+const asar = require('@electron/asar')
+
+async function findAsars(dir, depth = 0, out = []) {
+  if (depth > 6 || !existsSync(dir)) return out
+  for (const entry of await readdir(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name)
+    if (entry.isDirectory()) await findAsars(full, depth + 1, out)
+    else if (entry.name === 'app.asar') out.push(full)
+  }
+  return out
+}
+
+function auditAsar(asarPath) {
+  const rootPkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
+  const norm = (p) => p.replace(/\\/g, '/').replace(/^\//, '')
+  const native = (p) => (process.platform === 'win32' ? p.replace(/\//g, '\\') : p)
+  const pkgPaths = asar.listPackage(asarPath).map(norm)
+    .filter((p) => p.endsWith('/package.json') || p === 'package.json')
+  const present = new Set()
+  for (const p of pkgPaths) {
+    const m = p.match(/^node_modules\/(.+)\/package\.json$/)
+    if (m) present.add(m[1])
+  }
+  const required = new Set(Object.keys(rootPkg.dependencies ?? {}))
+  for (const p of pkgPaths) {
+    const j = JSON.parse(asar.extractFile(asarPath, native(p)).toString('utf8'))
+    for (const name of Object.keys(j.peerDependencies ?? {})) {
+      if (name.startsWith('@deepseek-ai/') && existsSync(join(ROOT, 'node_modules', name, 'package.json'))) {
+        required.add(name)
+      }
+    }
+  }
+  const missing = [...required].filter((n) => !present.has(n)).sort()
+  if (missing.length) {
+    throw new Error(`asar 缺少运行时依赖（${asarPath}）：${missing.join(', ')}`)
+  }
+  log(`[dist] ✔ asar 依赖审计通过：${required.size} 个必需包均在内（${asarPath}）`)
+}
+
+const buildStartedAt = Date.now()
 let builtCount = 0
 try {
   // 多平台共用一次前端/主进程构建
@@ -240,6 +286,15 @@ try {
   if (builtCount === 0) {
     throw new Error(`所有请求平台（${platforms.join(',')}）均无可构建目标或零产物：${dirOnly ? '--dir 免安装目录未产出任何平台' : `口味 ${effectiveFlavor} 的目标全部依赖 ${osPlatform()} 之外的宿主`}，请换宿主构建或改口味`)
   }
+  let audited = 0
+  for (const p of await findAsars(join(ROOT, 'dist'))) {
+    const info = await stat(p)
+    if (info.mtimeMs >= buildStartedAt - 60_000) {
+      auditAsar(p)
+      audited++
+    }
+  }
+  if (audited === 0) throw new Error('本次构建未产出可审计的 app.asar，依赖审计失败')
   log(`[dist] 构建成功（${dirOnly ? '--dir' : builtCount + ' 个平台'}），产物见 dist/`)
 } catch (error) {
   log(`[dist] ✖ 失败：${error instanceof Error ? error.message : String(error)}`)

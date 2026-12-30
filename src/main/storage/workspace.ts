@@ -5,6 +5,7 @@
 //   <workspace>/worlds/<worldId>/{project.json,setting.json,state.json,events.jsonl,divine.jsonl,snapshots/<year>.json}
 // 年度事务以 project.json 的 frontier 推进为唯一提交点；先写事件/快照/状态，最后原子落盘 project.json。
 import { join } from 'node:path'
+import { randomUUID } from 'node:crypto'
 import type { ZodType } from 'zod'
 import { readJsonl, readJsonFile, writeJsonAtomic, writeJsonlAtomic, appendJsonl, ensureDir, deleteDir, deleteFile, listDir, pathExists } from './atomic'
 import { hashState } from '../../shared/hash'
@@ -548,24 +549,113 @@ async function importWorldBundleUnlocked(root: string, payload: unknown): Promis
   return id
 }
 
-/** 工作空间内防止多实例并发写（单实例锁文件）。 */
-export async function acquireWorkspaceLock(root: string, pid: number): Promise<{ release: () => Promise<void> }> {
+/** 工作空间锁记录：pid + 心跳 + 令牌，兼容旧版仅含 pid 的锁文件。 */
+export interface WorkspaceLockRecord {
+  pid: number
+  token?: string
+  startedAt?: number
+  heartbeatAt?: number
+}
+
+export const LOCK_HEARTBEAT_MS = 5_000
+export const LOCK_STALE_MS = 20_000
+
+export interface LockProbeOptions {
+  /** 覆盖锁持有者活性判定，便于测试注入；默认为 OS 进程探测。 */
+  isActiveHolder?: (record: WorkspaceLockRecord) => Promise<boolean>
+}
+
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    // EPERM 表示进程存在但当前用户无权发信号（如系统服务），继续交给进程身份校验
+    return (err as NodeJS.ErrnoException)?.code === 'EPERM'
+  }
+}
+
+/** Windows 上读取 PID 对应的进程名；tasklist 输出为本地代码页，进程名为 ASCII，按 latin1 解析即可。 */
+async function windowsProcessName(pid: number): Promise<string | null> {
+  try {
+    const { execFile } = await import('node:child_process')
+    const { promisify } = await import('node:util')
+    const { stdout } = await promisify(execFile)(
+      'tasklist',
+      ['/FI', `PID eq ${pid}`, '/FO', 'CSV', '/NH'],
+      { windowsHide: true, timeout: 5_000, encoding: 'buffer', maxBuffer: 64 * 1024 }
+    )
+    const text = Buffer.isBuffer(stdout) ? stdout.toString('latin1') : String(stdout)
+    return text.trim().match(/^"([^"]+)"/)?.[1]?.toLowerCase() ?? null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 判定锁记录是否由仍活跃的 WorldWeaver 实例持有。
+ * 仅用 process.kill(pid, 0) 会在 PID 被系统复用后把残留锁误判为「另一实例占用」，
+ * 导致打包后的应用永久无法启动；心跳超时 + 进程名校验可自动接管陈旧锁。
+ */
+export async function isWorkspaceLockHolderActive(record: WorkspaceLockRecord): Promise<boolean> {
+  if (!Number.isInteger(record.pid) || record.pid <= 0) return false
+  if (typeof record.heartbeatAt === 'number' && Date.now() - record.heartbeatAt > LOCK_STALE_MS) return false
+  if (!pidAlive(record.pid)) return false
+  if (process.platform === 'win32') {
+    const name = await windowsProcessName(record.pid)
+    // 无法探测进程名时保守认为活跃，避免误判并发写；能识别时只认本应用进程。
+    if (name !== null && name !== 'worldweaver.exe' && name !== 'electron.exe') return false
+  }
+  return true
+}
+
+/** 工作空间内防止多实例并发写（单实例锁文件，崩溃残留或 PID 复用时自动接管）。 */
+export async function acquireWorkspaceLock(
+  root: string,
+  pid: number,
+  options: LockProbeOptions = {}
+): Promise<{ release: () => Promise<void> }> {
   await ensureWorkspace(root)
   const lockFile = join(root, '.lock')
-  const existing = await readJsonFile<{ pid: number }>(lockFile)
-  if (existing && typeof existing.pid === 'number' && existing.pid !== pid) {
-    let alive = false
-    try {
-      process.kill(existing.pid, 0)
-      alive = true
-    } catch { /* 进程已退出 */ }
-    if (alive) throw new Error(`工作空间正被另一 WorldWeaver 实例（PID ${existing.pid}）占用，请先关闭它。`)
+  let existing: WorkspaceLockRecord | undefined
+  try {
+    existing = await readJsonFile<WorkspaceLockRecord>(lockFile)
+  } catch {
+    // 损坏的锁文件按陈旧锁接管
+    existing = undefined
   }
-  await writeJsonAtomic(lockFile, { pid })
+  const isActiveHolder = options.isActiveHolder ?? isWorkspaceLockHolderActive
+  if (existing && existing.pid !== pid && await isActiveHolder(existing)) {
+    throw new Error(`工作空间正被另一 WorldWeaver 实例（PID ${existing.pid}）占用，请先关闭它。`)
+  }
+  const token = randomUUID()
+  const startedAt = Date.now() - Math.round(process.uptime() * 1000)
+  const record: WorkspaceLockRecord = { pid, token, startedAt, heartbeatAt: Date.now() }
+  await writeJsonAtomic(lockFile, record)
+  // 写后回读确认令牌归属，防止两个实例同时判定无锁后互相覆盖。
+  const current = await readJsonFile<WorkspaceLockRecord>(lockFile).catch(() => undefined)
+  if (current?.token !== token) {
+    throw new Error(`工作空间正被另一 WorldWeaver 实例（PID ${current?.pid ?? '未知'}）占用，请先关闭它。`)
+  }
+  let released = false
+  const timer = setInterval(() => {
+    if (released) return
+    void readJsonFile<WorkspaceLockRecord>(lockFile)
+      .then((cur) => {
+        if (!released && cur?.token === token) {
+          return writeJsonAtomic(lockFile, { ...cur, heartbeatAt: Date.now() })
+        }
+        return undefined
+      })
+      .catch(() => undefined)
+  }, LOCK_HEARTBEAT_MS)
+  timer.unref?.()
   return {
     release: async () => {
-      const cur = await readJsonFile<{ pid: number }>(lockFile)
-      if (cur?.pid === pid) await deleteFile(lockFile)
+      released = true
+      clearInterval(timer)
+      const cur = await readJsonFile<WorkspaceLockRecord>(lockFile).catch(() => undefined)
+      if (cur && (cur.token ? cur.token === token : cur.pid === pid)) await deleteFile(lockFile)
     }
   }
 }
