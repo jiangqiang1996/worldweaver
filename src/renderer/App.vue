@@ -14,6 +14,7 @@
 import { computed, onMounted, watch } from 'vue'
 import { darkTheme, type GlobalThemeOverrides } from 'naive-ui'
 import { useWorldStore } from './stores/world'
+import { api } from './api'
 
 const store = useWorldStore()
 const darkThemeChoice = computed(() => store.theme === 'dark' ? darkTheme : null)
@@ -86,9 +87,27 @@ const darkOverrides: GlobalThemeOverrides = {
 }
 const themeOverrides = computed(() => store.theme === 'dark' ? darkOverrides : lightOverrides)
 
-watch(() => store.theme, (v) => document.documentElement.classList.toggle('dark', v === 'dark'), { immediate: true })
+// Windows 下把应用顶栏接入系统窗口覆盖按钮（WCO）：标记平台、按当前主题同步原生按钮配色。
+function syncWindowChrome() {
+  const isWindows = /Windows/i.test(navigator.userAgent)
+  document.documentElement.classList.toggle('ww-win', isWindows)
+  if (!isWindows) return
+  const styles = getComputedStyle(document.documentElement)
+  const color = styles.getPropertyValue('--ww-surface').trim()
+  const symbolColor = styles.getPropertyValue('--ww-text').trim()
+  if (!color) return
+  void api.titlebar.setOverlay({ color, symbolColor, height: 52 }).catch((err) => {
+    console.warn('[WorldWeaver] 同步标题栏配色失败:', err)
+  })
+}
+
+watch(() => store.theme, (v) => {
+  document.documentElement.classList.toggle('dark', v === 'dark')
+  syncWindowChrome()
+}, { immediate: true })
 
 onMounted(() => {
+  syncWindowChrome()
   void store.init()
 })
 </script>

@@ -1,27 +1,16 @@
-// MCP 协议纯逻辑层：版本表、JSON-RPC 2.0 信封与错误码。
+// MCP 协议纯逻辑层：单一协议版本、JSON-RPC 2.0 信封与错误码。
 // 不依赖 Electron / Node / 网络，便于脱离运行时单测。
-// 同时兼容 2025-11-25 及以前的 initialize 握手与 2026-07-28 的无状态 server/discover。
+// 零兼容：仅实现 2026-07-28 无状态 Streamable HTTP 与 server/discover 握手。
 
 export const MCP_SERVER_NAME = 'worldweaver-mcp'
-export const MCP_SERVER_VERSION = '0.1.0'
-export const MCP_LATEST_PROTOCOL_VERSION = '2026-07-28'
-
-/** 服务端支持的协议版本（由新到旧）。 */
-export const MCP_SUPPORTED_VERSIONS = [
-  '2026-07-28',
-  '2025-11-25',
-  '2025-06-18',
-  '2025-03-26',
-  '2024-11-05'
-] as const
-
-export type McpProtocolVersion = (typeof MCP_SUPPORTED_VERSIONS)[number]
+export const MCP_SERVER_VERSION = '1.0.0'
+export const MCP_PROTOCOL_VERSION = '2026-07-28'
 
 export const MCP_INSTRUCTIONS = [
-  'WorldWeaver（世界织者）世界模拟器 MCP 服务。',
-  '建议工作流：world_list → world_get / world_events 了解当前世界 → world_advance / world_fast_forward 推进时间 → world_divine 下达上帝指令。',
-  '所有修改世界的工具都会写入本地工作空间；world_rewind 与 world_delete 会丢弃历史，必须显式传入 confirm=true。',
-  '世界设定遵循「模型只提案、引擎定状态」：用 world_divine 表达权威干预，而不是直接改写存档文件。'
+  'WorldWeaver（世界织者）世界模拟器 MCP 服务：提供世界查询、时间轴推进/回退、神谕干预、编年史与章节生成、实时模拟及世界包导入导出等能力。',
+  '可通过 tools/list 获取全部工具及其参数定义，通过 resources/list 发现只读世界资源。',
+  '所有写入操作都会直接作用于本地工作空间；world_rewind 与 world_delete 会丢弃历史，必须显式传入 confirm=true。',
+  '状态变更由本地引擎裁定并落盘，不直接修改存档文件。'
 ].join(' ')
 
 export const JSONRPC_ERRORS = {
@@ -92,7 +81,7 @@ export function makeError(id: string | number | null, code: number, message: str
   return { jsonrpc: '2.0', id, error: { code, message, ...(data === undefined ? {} : { data }) } }
 }
 
-/** 从请求 _meta 或 HTTP 头解析协议版本；未知版本返回 undefined（视为协商失败）。 */
+/** 从请求 _meta 或 HTTP 头解析协议版本；仅接受当前版本，未知返回 undefined。 */
 export function readProtocolVersion(
   params: Record<string, unknown> | undefined,
   headerValue?: string | null
@@ -102,16 +91,7 @@ export function readProtocolVersion(
   const raw = typeof fromMeta === 'string' && fromMeta.trim()
     ? fromMeta.trim()
     : (headerValue?.trim() || '')
-  if (!raw) return undefined
-  return (MCP_SUPPORTED_VERSIONS as readonly string[]).includes(raw) ? raw : undefined
-}
-
-/** initialize 版本协商：客户端声明的版本受支持则回显，否则回退到服务端最新版本。 */
-export function negotiateProtocolVersion(requested: unknown): McpProtocolVersion {
-  if (typeof requested === 'string' && (MCP_SUPPORTED_VERSIONS as readonly string[]).includes(requested)) {
-    return requested as McpProtocolVersion
-  }
-  return MCP_LATEST_PROTOCOL_VERSION
+  return raw === MCP_PROTOCOL_VERSION ? raw : undefined
 }
 
 export function serverCapabilities(): Record<string, unknown> {
@@ -125,19 +105,11 @@ export function serverInfo(): { name: string; version: string } {
   return { name: MCP_SERVER_NAME, version: MCP_SERVER_VERSION }
 }
 
-export function makeInitializeResult(requestedVersion: unknown): Record<string, unknown> {
-  return {
-    protocolVersion: negotiateProtocolVersion(requestedVersion),
-    capabilities: serverCapabilities(),
-    serverInfo: serverInfo(),
-    instructions: MCP_INSTRUCTIONS
-  }
-}
-
 export function makeDiscoverResult(): Record<string, unknown> {
   return {
     resultType: 'complete',
-    supportedVersions: [...MCP_SUPPORTED_VERSIONS],
+    protocolVersion: MCP_PROTOCOL_VERSION,
+    supportedVersions: [MCP_PROTOCOL_VERSION],
     capabilities: serverCapabilities(),
     instructions: MCP_INSTRUCTIONS,
     _meta: { 'io.modelcontextprotocol/serverInfo': serverInfo() },

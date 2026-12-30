@@ -4,12 +4,6 @@ import type {
   Character, Faction, Item, PowerSystem, Region, WorldEvent, WorldState
 } from '../schema'
 
-type Collection = 'characters' | 'factions' | 'regions' | 'powerSystems' | 'items'
-
-function col(state: WorldState, name: Collection): Array<{ id: string }> {
-  return state[name] as unknown as Array<{ id: string }>
-}
-
 export function findById<T extends { id: string }>(list: readonly T[], id?: string): T | undefined {
   if (!id) return undefined
   return list.find((x) => x.id === id)
@@ -25,16 +19,12 @@ export const getItem = (s: WorldState, id?: string): Item | undefined => findByI
 export const getPowerSystem = (s: WorldState, id?: string): PowerSystem | undefined =>
   findById(s.powerSystems, id)
 
-export function nameOf(s: WorldState, collection: Collection, id?: string): string {
-  const item = findById(col(s, collection) as Array<{ id: string; name?: string }>, id)
-  return item?.name ?? id ?? '未知'
-}
-
 export interface RelationEntry {
   targetId: string
   affinity: number
   trust: number
   label?: string
+  met?: boolean
 }
 
 /** 关系记录（Record<targetId, rel>）转为数组，便于 UI 与遍历。 */
@@ -44,7 +34,8 @@ export function relationsList(char: Character | undefined): RelationEntry[] {
     targetId,
     affinity: v?.affinity ?? 0,
     trust: v?.trust ?? 0,
-    label: v?.label
+    label: v?.label,
+    met: v?.met
   }))
 }
 
@@ -104,101 +95,4 @@ export function canKnowEvent(char: Character, event: WorldEvent, state: WorldSta
 /** 该角色可见的全部事件（按认知边界过滤）。 */
 export function knownEventsFor(char: Character, events: readonly WorldEvent[], state: WorldState): WorldEvent[] {
   return events.filter((e) => canKnowEvent(char, e, state))
-}
-
-export interface PerceptionContext {
-  character: {
-    id: string
-    name: string
-    identity?: string
-    personality: string[]
-    goals: Character['goals']
-    locationRegionId?: string
-    affiliationId?: string
-    realm: string
-    alive: boolean
-    injury?: string
-    tags: string[]
-    inventory: Array<{ id: string; name: string; category: string }>
-  }
-  region?: { id: string; name: string; description: string; adjacent: Array<{ id: string; name: string }> }
-  faction?: { id: string; name: string; status: string }
-  relations: RelationEntry[]
-  /** 仅包含该角色可见可知的近期事件（已过滤未知信息） */
-  recentEvents: Array<{ id: string; year: number; type: string; title: string; summary: string; importance: number }>
-  guidance: Array<{ text: string; weight: number; expiresYear?: number }>
-}
-
-/**
- * 构建角色感知上下文：严格过滤未知事件，不注入其他角色的私有记忆/目标，防止“开天眼”。
- * recentLimit 控制上下文长度（成本控制）。
- */
-export function buildPerception(
-  char: Character,
-  state: WorldState,
-  events: readonly WorldEvent[],
-  opts: { year: number; recentLimit?: number; guidance?: Array<{ text: string; weight: number; expiresYear?: number }> }
-): PerceptionContext {
-  const limit = opts.recentLimit ?? 12
-  const visible = knownEventsFor(char, events, state)
-    .filter((e) => e.year <= opts.year)
-    .sort((a, b) => a.year - b.year || a.sequence - b.sequence)
-    .slice(-limit)
-    .map((e) => ({
-      id: e.id,
-      year: e.year,
-      type: e.type,
-      title: e.title,
-      summary: e.summary,
-      importance: e.importance
-    }))
-
-  const region = getRegion(state, char.locationRegionId)
-  const faction = getFaction(state, char.affiliationId)
-
-  return {
-    character: {
-      id: char.id,
-      name: char.name,
-      identity: char.profile.identity,
-      personality: char.personality,
-      goals: char.goals,
-      locationRegionId: char.locationRegionId,
-      affiliationId: char.affiliationId,
-      realm: realmName(char, state),
-      alive: char.state.alive,
-      injury: char.state.injury,
-      tags: char.state.tags,
-      inventory: (char.inventoryItemIds ?? [])
-        .map((iid) => getItem(state, iid))
-        .filter((it): it is Item => !!it)
-        .map((it) => ({ id: it.id, name: it.name, category: it.category }))
-    },
-    region: region
-      ? {
-          id: region.id,
-          name: region.name,
-          description: region.description,
-          adjacent: region.adjacency
-            .map((rid) => getRegion(state, rid))
-            .filter((r): r is Region => !!r)
-            .map((r) => ({ id: r.id, name: r.name }))
-        }
-      : undefined,
-    faction: faction ? { id: faction.id, name: faction.name, status: faction.status } : undefined,
-    relations: relationsList(char),
-    recentEvents: visible,
-    guidance: (opts.guidance ?? []).filter((g) => g.expiresYear === undefined || g.expiresYear >= opts.year)
-  }
-}
-
-/** 世界百科：按分类统计条目（FR-3.6/3.7 自动生长的只读投影）。 */
-export function encyclopedia(state: WorldState) {
-  return {
-    regions: state.regions,
-    factions: state.factions,
-    powerSystems: state.powerSystems,
-    items: state.items,
-    characters: state.characters
-  }
 }

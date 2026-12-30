@@ -1,7 +1,13 @@
 // 类型化 IPC 处理器：唯一白名单入口，返回统一 IpcResult 信封。
 import { ipcMain, dialog, BrowserWindow } from 'electron'
 import { join } from 'node:path'
-import { IPC } from '../../shared/ipc-channels'
+import {
+  IPC,
+  type AdvancePayload, type ChapterPayload, type CharacterUpdatePayload, type ConfigPayload, type DivinePayload,
+  type FastForwardPayload, type LiveSpeedPayload, type LiveStartPayload,
+  type ParseCharactersPayload, type RenamePayload, type RewindPayload,
+  type SnapshotPayload, type TitlebarOverlayPayload, type WorldIdPayload
+} from '../../shared/ipc-channels'
 import type { IpcResult } from '../../shared/schema'
 import { SimulationOrchestrator, type PushEvent } from '../simulation/orchestrator'
 import { getWorkspaceRoot, setWorkspaceRoot } from '../storage/locations'
@@ -84,33 +90,35 @@ export class IpcController {
     })
 
     handle(IPC.WORLDS_LIST, () => this.orchestra.listWorlds())
-    handle(IPC.WORLDS_CREATE, (payload: any) => this.orchestra.createWorld(payload))
-    handle(IPC.WORLDS_GET, (payload: any) => this.orchestra.loadWorld(payload.worldId))
-    handle(IPC.WORLDS_RENAME, (payload: any) => this.orchestra.renameWorld(payload.worldId, payload.name))
-    handle(IPC.WORLDS_DELETE, (payload: any) => this.orchestra.deleteWorld(payload.worldId))
-    handle(IPC.WORLDS_ADVANCE, (payload: any) => this.orchestra.advance(payload.worldId, payload.years ?? 1))
-    handle(IPC.WORLDS_STEP, (payload: any) => this.orchestra.advance(payload.worldId, 1))
-    handle(IPC.WORLDS_FAST_FORWARD, (payload: any) => this.orchestra.fastForward(payload.worldId, payload.targetYear))
-    handle(IPC.WORLDS_PAUSE, (payload: any) => { this.orchestra.pause(payload.worldId); return true })
-    handle(IPC.WORLDS_CANCEL, (payload: any) => { this.orchestra.cancel(payload.worldId); return true })
-    handle(IPC.WORLDS_REWIND, (payload: any) => this.orchestra.rewind(payload.worldId, payload.targetYear, { rerollToFrontier: payload.rerollToFrontier }))
-    handle(IPC.WORLDS_DIVINE, (payload: any) => this.orchestra.enqueueDivine(payload.worldId, payload.text))
-    handle(IPC.WORLDS_CONFIG, (payload: any) => this.orchestra.updateConfig(payload.worldId, payload.config ?? {}))
-    handle(IPC.WORLDS_STATUS, (payload: any) => this.orchestra.getRunStatus(payload.worldId))
-    handle(IPC.WORLDS_SNAPSHOT, (payload: any) => this.orchestra.getSnapshot(payload.worldId, payload.year))
-    handle(IPC.WORLDS_CHRONICLE, (payload: any) => this.orchestra.exportChronicle(payload.worldId, payload.options ?? {}))
-    handle(IPC.WORLDS_CHAPTER, (payload: any) => this.orchestra.generateChapter(payload.worldId, payload))
-    handle(IPC.WORLDS_PARSE_CHARACTERS, (payload: any) => this.orchestra.parseCharacterTexts(payload.texts ?? []))
-    handle(IPC.LIVE_START, (payload: any) => this.orchestra.startLive(payload.worldId, payload.speed))
-    handle(IPC.LIVE_PAUSE, (payload: any) => this.orchestra.pauseLive(payload.worldId))
-    handle(IPC.LIVE_SPEED, (payload: any) => this.orchestra.setLiveSpeed(payload.worldId, payload.speed))
-    handle(IPC.LIVE_VIEW, (payload: any) => this.orchestra.getLiveView(payload.worldId))
-    handle(IPC.LIVE_STOP, (payload: any) => { void this.orchestra.stopLive(payload.worldId); return true })
-    handle(IPC.WORLDS_EXPORT, async (payload: any) => {
+    handle(IPC.WORLDS_CREATE, (payload: Parameters<SimulationOrchestrator['createWorld']>[0]) => this.orchestra.createWorld(payload))
+    handle(IPC.WORLDS_GET, (payload: WorldIdPayload) => this.orchestra.loadWorld(payload.worldId))
+    handle(IPC.WORLDS_RENAME, (payload: RenamePayload) => this.orchestra.renameWorld(payload.worldId, payload.name))
+    handle(IPC.WORLDS_DELETE, (payload: WorldIdPayload) => this.orchestra.deleteWorld(payload.worldId))
+    handle(IPC.WORLDS_ADVANCE, (payload: AdvancePayload) => this.orchestra.advance(payload.worldId, payload.years ?? 1))
+    handle(IPC.WORLDS_FAST_FORWARD, (payload: FastForwardPayload) => this.orchestra.fastForward(payload.worldId, payload.targetYear))
+    handle(IPC.WORLDS_PAUSE, (payload: WorldIdPayload) => { this.orchestra.pause(payload.worldId); return true })
+    handle(IPC.WORLDS_CANCEL, (payload: WorldIdPayload) => { this.orchestra.cancel(payload.worldId); return true })
+    handle(IPC.WORLDS_REWIND, (payload: RewindPayload) => this.orchestra.rewind(payload.worldId, payload.targetYear, { rerollToFrontier: payload.rerollToFrontier }))
+    handle(IPC.WORLDS_DIVINE, (payload: DivinePayload) => this.orchestra.enqueueDivine(payload.worldId, payload.text))
+    handle(IPC.WORLDS_CONFIG, (payload: ConfigPayload) => this.orchestra.updateConfig(payload.worldId, payload.config ?? {}))
+    handle(IPC.WORLDS_CHARACTER_UPDATE, (payload: CharacterUpdatePayload) =>
+      this.orchestra.updateCharacter(payload.worldId, payload.characterId, payload.patch as never))
+    handle(IPC.WORLDS_STATUS, (payload: WorldIdPayload) => this.orchestra.getRunStatus(payload.worldId))
+    handle(IPC.WORLDS_SNAPSHOT, (payload: SnapshotPayload) => this.orchestra.getSnapshot(payload.worldId, payload.year))
+    handle(IPC.WORLDS_CHRONICLE, (payload: WorldIdPayload & { options?: Parameters<SimulationOrchestrator['exportChronicle']>[1] }) =>
+      this.orchestra.exportChronicle(payload.worldId, payload.options ?? {}))
+    handle(IPC.WORLDS_CHAPTER, (payload: ChapterPayload) => this.orchestra.generateChapter(payload.worldId, payload))
+    handle(IPC.WORLDS_PARSE_CHARACTERS, (payload: ParseCharactersPayload) => this.orchestra.parseCharacterTexts(payload.texts ?? []))
+    handle(IPC.LIVE_START, (payload: LiveStartPayload) => this.orchestra.startLive(payload.worldId, payload.speed))
+    handle(IPC.LIVE_PAUSE, (payload: WorldIdPayload) => this.orchestra.pauseLive(payload.worldId))
+    handle(IPC.LIVE_SPEED, (payload: LiveSpeedPayload) => this.orchestra.setLiveSpeed(payload.worldId, payload.speed))
+    handle(IPC.LIVE_VIEW, (payload: WorldIdPayload) => this.orchestra.getLiveView(payload.worldId))
+    handle(IPC.WORLDS_EXPORT, async (payload: WorldIdPayload) => {
       const bundle = await this.orchestra.exportWorld(payload.worldId)
+      const project = bundle.project as { name?: string }
       const res = await dialog.showSaveDialog({
         title: '导出世界包',
-        defaultPath: join(await getWorkspaceRoot(), `${String((bundle.project as any)?.name ?? 'world')}.worldweaver.json`),
+        defaultPath: join(await getWorkspaceRoot(), `${project.name ?? 'world'}.worldweaver.json`),
         filters: [{ name: 'WorldWeaver 世界包', extensions: ['json'] }]
       })
       if (res.canceled || !res.filePath) return { canceled: true }
@@ -132,18 +140,25 @@ export class IpcController {
     handle(IPC.MCP_SETTINGS_GET, () => this.getMcpUiSettings())
     handle(IPC.MCP_SETTINGS_SAVE, (payload: Record<string, unknown>) => this.updateMcpSettings(payload ?? {}))
     handle(IPC.MCP_TOKEN_REGENERATE, () => this.updateMcpSettings({ regenerateToken: true }))
+
+    // 自定义标题栏：渲染层按当前明暗主题同步 Windows 覆盖按钮配色（仅 win32 生效）。
+    handle(IPC.TITLEBAR_SET_OVERLAY, async (payload: TitlebarOverlayPayload | undefined) => {
+      if (process.platform !== 'win32') return false
+      const win = BrowserWindow.getAllWindows()[0]
+      if (!win || win.isDestroyed()) return false
+      const options: { color?: string; symbolColor?: string; height?: number } = {}
+      if (payload?.color) options.color = payload.color
+      if (payload?.symbolColor) options.symbolColor = payload.symbolColor
+      if (typeof payload?.height === 'number') options.height = payload.height
+      win.setTitleBarOverlay(options)
+      return true
+    })
   }
 
   // ==================== 开放 HTTP MCP 服务 ====================
 
   private mcpBackend() {
-    return createMcpBackend({
-      orchestra: () => this.orchestra,
-      getMcpStatus: () => {
-        const { token: _token, ...status } = this.getMcpUiSettings()
-        return { ...status, tools: MCP_TOOLS.length }
-      }
-    })
+    return createMcpBackend(() => this.orchestra)
   }
 
   private getMcpUiSettings(): McpUiSettings {
@@ -160,21 +175,26 @@ export class IpcController {
     this.mcpServer = null
     this.mcpStatusError = undefined
     if (this.mcpSettings.enabled) {
-      try {
-        const server = new McpHttpServer({
-          host: this.mcpSettings.host === 'localhost' ? '127.0.0.1' : this.mcpSettings.host,
-          port: this.mcpSettings.port,
-          token: this.mcpSettings.token,
-          requireAuth: this.mcpSettings.requireAuth,
-          backend: this.mcpBackend(),
-          legacySse: true
-        })
-        await server.start()
-        this.mcpServer = server
-        console.info(`[WorldWeaver MCP] HTTP 服务已启动：${this.getMcpUiSettings().endpoint}（${MCP_TOOLS.length} 个工具）`)
-      } catch (err) {
-        this.mcpStatusError = err instanceof Error ? err.message : String(err)
+      if (this.mcpSettings.requireAuth && !this.mcpSettings.token) {
+        // 令牌解密失败时绝不能以空令牌启动鉴权服务，否则 requireAuth 形同虚设
+        this.mcpStatusError = 'MCP 令牌读取失败，请重新生成令牌后重试。'
         console.error('[WorldWeaver MCP] 启动失败:', this.mcpStatusError)
+      } else {
+        try {
+          const server = new McpHttpServer({
+            host: this.mcpSettings.host === 'localhost' ? '127.0.0.1' : this.mcpSettings.host,
+            port: this.mcpSettings.port,
+            token: this.mcpSettings.token,
+            requireAuth: this.mcpSettings.requireAuth,
+            backend: this.mcpBackend()
+          })
+          await server.start()
+          this.mcpServer = server
+          console.info(`[WorldWeaver MCP] HTTP 服务已启动：${this.getMcpUiSettings().endpoint}（${MCP_TOOLS.length} 个工具）`)
+        } catch (err) {
+          this.mcpStatusError = err instanceof Error ? err.message : String(err)
+          console.error('[WorldWeaver MCP] 启动失败:', this.mcpStatusError)
+        }
       }
     }
     const { token: _token, ...status } = this.getMcpUiSettings()

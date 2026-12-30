@@ -4,6 +4,7 @@ node_modules/
 # 构建与打包产出（electron-vite / electron-builder）
 out/
 dist/
+dist-*/
 release/
 *.exe
 *.dmg
@@ -13,8 +14,11 @@ release/
 
 # 测试与覆盖率产出
 coverage/
+coverage-*/
 test-results/
+test-results-*/
 playwright-report/
+tests/e2e/reports/
 
 # 缓存与临时文件
 .vite/

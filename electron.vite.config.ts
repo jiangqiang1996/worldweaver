@@ -8,16 +8,21 @@ import { fileURLToPath } from 'node:url'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 
-// 与 ink-mind 同代分层：main / preload / renderer 三进程，别名一致。
+// main / preload / renderer 三进程分层，别名一致。
+// 输出采用固定文件名且不清空目录：重复构建直接覆盖，避免旧产物累积与批量删除。
 export default defineConfig({
   main: {
     build: {
       outDir: 'out/main',
+      emptyOutDir: false,
       minify: 'oxc',
       rollupOptions: {
         input: { index: resolve(__dirname, 'src/main/index.ts') },
-        // 原生模块与 electron 外置（与 ink-mind 同口径，避免打包器符号冲突）
-        external: ['electron', 'koffi']
+        external: ['electron'],
+        output: {
+          entryFileNames: '[name].js',
+          chunkFileNames: 'chunks/[name].js'
+        }
       }
     },
     resolve: {
@@ -48,11 +53,19 @@ export default defineConfig({
   },
   renderer: {
     root: resolve(__dirname, 'src/renderer'),
+    // 允许通过环境变量指定依赖预构建缓存目录，便于隔离开发缓存
+    cacheDir: process.env.WORLDWEAVER_VITE_CACHE,
     build: {
       outDir: resolve(__dirname, 'out/renderer'),
+      emptyOutDir: false,
       minify: 'oxc',
       rollupOptions: {
-        input: { index: resolve(__dirname, 'src/renderer/index.html') }
+        input: { index: resolve(__dirname, 'src/renderer/index.html') },
+        output: {
+          entryFileNames: 'assets/[name].js',
+          chunkFileNames: 'assets/[name].js',
+          assetFileNames: 'assets/[name][extname]'
+        }
       }
     },
     resolve: {

@@ -103,8 +103,8 @@
         </div>
 
         <div class="live-legend">
-          <span><i class="dot" style="background:#7a4a3a" /> 角色与行迹</span>
-          <span><i class="dot" style="background:#9a3b2c" /> 交谈中</span>
+          <span><i class="dot" style="background:var(--ww-gold)" /> 角色与行迹</span>
+          <span><i class="dot" style="background:var(--ww-accent)" /> 交谈中</span>
           <span><i class="dot" style="background:var(--ww-border-strong)" /> 区域邻接</span>
         </div>
       </div>
@@ -180,7 +180,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { TIME_SCALES, type LiveView } from '../../shared/engine/live'
 
 const props = defineProps<{ frame: LiveView | null }>()
@@ -193,6 +193,7 @@ const tabs = [
 ] as const
 const sideTab = ref<'actions' | 'dialogue' | 'log'>('dialogue')
 const selectedActorId = ref<string | null>(null)
+watch(() => props.frame?.worldId, () => { selectedActorId.value = null })
 
 const speedOptions = TIME_SCALES.map((s) => ({ label: s.label, value: s.minutesPerSecond }))
 const activeConversations = computed(() => props.frame?.conversations.filter(c => c.active).length ?? 0)
@@ -205,9 +206,9 @@ function actorById(id: string) { return props.frame?.actors.find((a) => a.id ===
 function regionName(id?: string) { return props.frame?.regions.find((r) => r.id === id)?.name ?? '荒野' }
 function regionRadius(r: LiveView['regions'][number]) { return r.status === 'ruined' ? 22 : 26 + Math.min(8, r.danger) }
 function regionFill(r: LiveView['regions'][number]) {
-  if (r.status === 'ruined') return 'rgba(154,59,44,0.08)'
-  if (r.status === 'hidden') return 'rgba(138,107,61,0.08)'
-  return 'rgba(63,98,80,0.06)'
+  if (r.status === 'ruined') return 'color-mix(in srgb, var(--ww-danger) 8%, transparent)'
+  if (r.status === 'hidden') return 'color-mix(in srgb, var(--ww-gold) 8%, transparent)'
+  return 'color-mix(in srgb, var(--ww-pine) 7%, transparent)'
 }
 function regionStroke(r: LiveView['regions'][number]) {
   if (r.status === 'ruined') return 'var(--ww-danger)'

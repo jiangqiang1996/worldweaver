@@ -70,14 +70,14 @@ async function createSample() {
 }
 
 describeReal('真实模型：产品链路验收', () => {
-  it('模型网关连接测试成功并返回目标模型', { timeout: 120_000, retry: 1 }, async () => {
+  it('模型网关连接测试成功并返回目标模型', { timeout: 300_000, retry: 0 }, async () => {
     const gw = await refreshGateway()
     const res = await gw.testConnection()
     expect(res.ok).toBe(true)
     expect(res.models).toContain(profile!.modelId)
   })
 
-  it('一段话角色定义由真实模型抽取结构化字段且不编造', { timeout: 120_000, retry: 1 }, async () => {
+  it('一段话角色定义由真实模型抽取结构化字段且不编造', { timeout: 300_000, retry: 0 }, async () => {
     const raw = '张三，男，三十岁，眉目清朗，青云宗大弟子，性格沉稳、重情义，目标是精进修为、守护宗门。'
     const { fields, usedModel } = await parseCharacterWithModel(raw, await refreshGateway())
     expect(usedModel).toBe(true)
@@ -90,7 +90,7 @@ describeReal('真实模型：产品链路验收', () => {
     expect(fields.definitionRaw).toBe(raw)
   })
 
-  it('角色行动提案与编年史叙事均通过 zod 严格校验', { timeout: 180_000, retry: 1 }, async () => {
+  it('角色行动提案与编年史叙事均通过 zod 严格校验', { timeout: 420_000, retry: 1 }, async () => {
     const port = createModelPort(await refreshGateway())
     const bundle = await createSample()
     const state = bundle.state
@@ -139,9 +139,9 @@ describeReal('真实模型：产品链路验收', () => {
     expect(valid.narrative.length).toBeGreaterThan(30)
   })
 
-  it('模糊神谕经模型归一后权威生效，且回退可撤销', { timeout: 180_000, retry: 1 }, async () => {
+  it('模糊神谕经模型归一后权威生效，且回退可撤销', { timeout: 420_000, retry: 0 }, async () => {
     const b = await createSample()
-    await orch.fastForward(b.project.id, 102)
+    await orch.fastForward(b.project.id, 101)
     // 规则解析器无法直接命中：“彻底抹掉”不在毁灭词表，交由模型归一
     const res = await orch.enqueueDivine(b.project.id, '一场横贯天穹的灾劫彻底抹掉了青云宗')
     expect(res.applied, res.message).toBe(true)
@@ -151,15 +151,15 @@ describeReal('真实模型：产品链路验收', () => {
     expect(cmd?.intent?.interpretation).toContain('彻底抹掉')
     expect(after.project.stats.totalTokens).toBeGreaterThan(0)
 
-    await orch.rewind(b.project.id, 101)
+    await orch.rewind(b.project.id, 100)
     const undone = await orch.loadWorld(b.project.id)
     expect(undone.state.factions.find((f) => f.id === 'f_1')?.status).toBe('active')
     expect(undone.commands.some((c) => c.rawText.includes('彻底抹掉'))).toBe(false)
   })
 
-  it('年度推演真正调用模型并产生非规则模板的叙事与 token 统计', { timeout: 240_000, retry: 1 }, async () => {
+  it('年度推演真正调用模型并产生非规则模板的叙事与 token 统计', { timeout: 420_000, retry: 0 }, async () => {
     const b = await createSample()
-    await orch.fastForward(b.project.id, 102)
+    await orch.fastForward(b.project.id, 101)
     const after = await orch.loadWorld(b.project.id)
     expect(after.project.stats.totalCalls).toBeGreaterThan(0)
     expect(after.project.stats.totalTokens).toBeGreaterThan(0)
@@ -168,12 +168,17 @@ describeReal('真实模型：产品链路验收', () => {
     expect(withNarrative.length).toBeGreaterThan(0)
   })
 
-  it('实时模式对白与章节初稿由真实模型生成', { timeout: 240_000, retry: 1 }, async () => {
+  it('实时模式对白与章节初稿由真实模型生成', { timeout: 420_000, retry: 0 }, async () => {
     const b = await createSample()
     const frame = await orch.startLive(b.project.id, 43_200) // 1 月/秒
     expect(frame.running).toBe(true)
-    await new Promise((resolve) => setTimeout(resolve, 2200))
-    const live = orch.getLiveView(b.project.id)!
+    // 真实模型在长提示词/排队时可能耗时数十秒；实时 tick 等待模型返回后才推进世界时钟，故轮询而非固定等待
+    let live = orch.getLiveView(b.project.id)!
+    const deadline = Date.now() + 120_000
+    while (live.stats.totalDialogues === 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 500))
+      live = orch.getLiveView(b.project.id)!
+    }
     expect(live.stats.totalDialogues).toBeGreaterThan(0)
     expect(live.activities.some((a) => a.kind === 'dialogue')).toBe(true)
     await orch.stopLive(b.project.id)

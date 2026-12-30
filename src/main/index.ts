@@ -37,6 +37,7 @@ if (!app.requestSingleInstanceLock()) {
 
 async function createWindow(): Promise<void> {
   const preload = join(__dirname, '../preload/index.cjs')
+  const isWindows = process.platform === 'win32'
   mainWindow = new BrowserWindow({
     width: 1440,
     height: 900,
@@ -45,6 +46,12 @@ async function createWindow(): Promise<void> {
     show: false,
     autoHideMenuBar: true,
     title: '世界织者 WorldWeaver',
+    // Windows：隐藏系统白色标题栏，改用与应用顶栏同色的原生覆盖按钮（最小化/最大化/关闭），
+    // 保留窗口吸附、双击最大化与无障碍；macOS/Linux 仍使用系统原生边框。
+    ...(isWindows ? {
+      titleBarStyle: 'hidden' as const,
+      titleBarOverlay: { color: '#23211d', symbolColor: '#e6dfd1', height: 52 }
+    } : {}),
     webPreferences: {
       preload,
       contextIsolation: true,
@@ -74,6 +81,10 @@ app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit()
 })
 
-app.on('before-quit', () => {
-  void controller.stop()
+let quitting = false
+app.on('before-quit', (event) => {
+  if (quitting) return
+  event.preventDefault()
+  quitting = true
+  void controller.stop().finally(() => app.quit())
 })

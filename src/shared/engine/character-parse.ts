@@ -10,6 +10,7 @@ export interface ParsedCharacterFields {
   age?: number
   appearance?: string
   identity?: string
+  lifespanYears?: number
   personality: string[]
   goals: string[]
   definitionRaw: string
@@ -24,6 +25,7 @@ const IDENTITY_RE =
   /([一-龥]{2,14}?(?:大弟子|弟子|掌门|宗主|长老|高手|门主|教主|城主|家主|少主|大师兄|师姐|师妹|师兄|散修|剑修|修士|真人|老祖|弟子))/
 const PERSONALITY_RE = /性格(?:是|为)?([^，。；;]+)/
 const GOAL_RE = /(?:目标是|目标为|立志|想要|希望|誓要)([^，。；;]+)/
+const LIFESPAN_RE = /(?:寿元|阳寿|寿命)(?:约|为|有)?\s*(\d{1,3}|[一二两三四五六七八九十百]+)\s*(?:载|年)/
 
 const CN_DIGITS: Record<string, number> = {
   一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9
@@ -70,6 +72,7 @@ export function parseCharacterFields(raw: string): ParsedCharacterFields {
   const identityMatch = IDENTITY_RE.exec(text)
   const personalityMatch = PERSONALITY_RE.exec(text)
   const goalMatch = GOAL_RE.exec(text)
+  const lifespanMatch = LIFESPAN_RE.exec(text)
 
   return {
     name,
@@ -77,6 +80,7 @@ export function parseCharacterFields(raw: string): ParsedCharacterFields {
     age: ageMatch ? parseAgeNumber(ageMatch[1]) : undefined,
     appearance: appearanceMatch?.[1]?.trim(),
     identity: identityMatch?.[1]?.trim(),
+    lifespanYears: lifespanMatch ? parseAgeNumber(lifespanMatch[1]) : undefined,
     personality: personalityMatch ? splitList(personalityMatch[1]) : [],
     goals: goalMatch ? [goalMatch[1].trim()] : [],
     definitionRaw: text
@@ -105,9 +109,10 @@ export function parseCharacterText(raw: string): Character {
     abilities: { realmIndex: 0, skills: [] },
     inventoryItemIds: [],
     relations: {},
-    state: { alive: true, tags: [] },
+    state: { alive: true, lifespanYears: f.lifespanYears, tags: [] },
     memory: { knownEventIds: [], privateNotes: [], summary: '' },
     agent: { enabled: true, importance: 'normal' },
+    lineage: { parentIds: [], childIds: [], generation: 1 },
     affiliationId: undefined,
     locationRegionId: undefined
   } as Character

@@ -31,7 +31,6 @@ export const api = {
     rename: (worldId: string, name: string) => unwrap(window.worldweaver.worlds.rename({ worldId, name })),
     delete: (worldId: string) => unwrap(window.worldweaver.worlds.delete({ worldId })),
     advance: (worldId: string, years = 1) => unwrap(window.worldweaver.worlds.advance({ worldId, years })),
-    step: (worldId: string) => unwrap(window.worldweaver.worlds.step({ worldId })),
     fastForward: (worldId: string, targetYear: number) => unwrap(window.worldweaver.worlds.fastForward({ worldId, targetYear })),
     pause: (worldId: string) => unwrap(window.worldweaver.worlds.pause({ worldId })),
     cancel: (worldId: string) => unwrap(window.worldweaver.worlds.cancel({ worldId })),
@@ -39,6 +38,8 @@ export const api = {
       unwrap(window.worldweaver.worlds.rewind({ worldId, targetYear, rerollToFrontier })),
     divine: (worldId: string, text: string) => unwrap(window.worldweaver.worlds.divine({ worldId, text })),
     config: (worldId: string, config: Record<string, unknown>) => unwrap(window.worldweaver.worlds.config({ worldId, config })),
+    characterUpdate: (worldId: string, characterId: string, patch: Record<string, unknown>) =>
+      unwrap(window.worldweaver.worlds.characterUpdate({ worldId, characterId, patch })),
     status: (worldId: string) => unwrap(window.worldweaver.worlds.status({ worldId })),
     snapshot: (worldId: string, year: number) => unwrap(window.worldweaver.worlds.snapshot({ worldId, year })),
     exportBundle: (worldId: string) => unwrap(window.worldweaver.worlds.exportBundle({ worldId })),
@@ -52,13 +53,16 @@ export const api = {
     start: (worldId: string, speed?: number) => unwrap(window.worldweaver.live.start({ worldId, speed })),
     pause: (worldId: string) => unwrap(window.worldweaver.live.pause({ worldId })),
     speed: (worldId: string, speed: number) => unwrap(window.worldweaver.live.speed({ worldId, speed })),
-    view: (worldId: string) => unwrap(window.worldweaver.live.view({ worldId })),
-    stop: (worldId: string) => unwrap(window.worldweaver.live.stop({ worldId }))
+    view: (worldId: string) => unwrap(window.worldweaver.live.view({ worldId }))
   },
   mcp: {
     get: () => unwrap(window.worldweaver.mcp.get()),
     save: (payload: Record<string, unknown>) => unwrap(window.worldweaver.mcp.save(payload)),
     regenerateToken: () => unwrap(window.worldweaver.mcp.regenerateToken())
+  },
+  titlebar: {
+    setOverlay: (payload: { color?: string; symbolColor?: string; height?: number }) =>
+      unwrap(window.worldweaver.titlebar.setOverlay(payload))
   },
   onPush: (cb: (event: import('../main/simulation/orchestrator').PushEvent) => void) =>
     window.worldweaver.onPush(cb as (data: unknown) => void)

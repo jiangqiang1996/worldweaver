@@ -1,0 +1,47 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [develop]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Verify (typecheck / tests / build)
+    runs-on: windows-latest
+    # vitest 单配置同时收集 tests/unit 与 tests/integration（均为离线用例：
+    # 模型对白在测试里以 mock 回调注入，集成测试走离线规则引擎），无需任何密钥或本地模型端点。
+    # 加上类型检查与 electron-vite 构建，30 分钟余量充足。
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          # 与 package.json engines（^22.22.2 || ^24.15.0 || >=26.0.0）对齐；CI 用 Node 24 LTS
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Typecheck
+        run: npm run lint
+
+      - name: Unit + integration tests
+        run: npm test
+
+      - name: Production build
+        run: npm run build
+
+      - name: Electron E2E
+        run: npm run test:e2e

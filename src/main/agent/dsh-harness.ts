@@ -125,7 +125,8 @@ export async function createDshClient(opts: {
       try {
         const models = await ctx.llm.listModels(ROUTE_ID)
         return models.map((m) => m.id)
-      } catch {
+      } catch (err) {
+        console.warn('[dsh-harness] 模型列表不可用，沿用当前模型名:', err instanceof Error ? err.message : String(err))
         return [opts.model]
       }
     },

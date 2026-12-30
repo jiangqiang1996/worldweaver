@@ -1,18 +1,15 @@
 // MCP 工具与资源注册表：唯一白名单，所有入参经 zod 校验后转发给主进程编排器。
 // 保持与渲染层 IPC 完全同构：模型/外部 AI 不能绕过引擎直接改存档文件。
 import { z } from 'zod'
-import { WorldSettingSchema, SimulationConfigSchema } from '../../shared/schema'
+import {
+  WorldSettingSchema, SimulationConfigSchema, SimulationConfigPatchSchema, CharacterPatchSchema
+} from '../../shared/schema'
 import { defaultSetting } from '../../shared/engine/defaults'
 import type { CreateWorldInput, ChronicleExportOptions } from '../simulation/orchestrator'
 import type { WorldBundle } from '../storage/workspace'
-import type { PublicModelSettings } from '../agent/model-gateway'
 
 /** 主进程能力端口，由 IpcController 注入实现（测试中可用桩实现）。 */
 export interface McpBackend {
-  getWorkspaceInfo(): Promise<{ root: string }>
-  getPublicModelSettings(): Promise<PublicModelSettings>
-  saveModelSettings(payload: Record<string, unknown>): Promise<PublicModelSettings>
-  testModel(): Promise<{ ok: boolean; message: string; models: string[] }>
   listWorlds(): Promise<unknown>
   loadWorld(worldId: string): Promise<WorldBundle>
   createWorld(input: CreateWorldInput): Promise<unknown>
@@ -25,7 +22,8 @@ export interface McpBackend {
   rewind(worldId: string, targetYear: number, opts?: { rerollToFrontier?: boolean }): Promise<unknown>
   enqueueDivine(worldId: string, text: string): Promise<unknown>
   updateConfig(worldId: string, patch: Record<string, unknown>): Promise<unknown> | unknown
-  getRunStatus(worldId: string): Promise<unknown> | unknown
+  updateCharacter(worldId: string, characterId: string, patch: Record<string, unknown>): Promise<unknown>
+  getRunStatus(worldId: string, bundle?: WorldBundle): Promise<unknown> | unknown
   getSnapshot(worldId: string, year: number): Promise<unknown>
   exportChronicle(worldId: string, opts?: ChronicleExportOptions): Promise<string>
   generateChapter(worldId: string, opts: { fromYear: number; toYear: number; style?: string }): Promise<unknown>
@@ -36,8 +34,7 @@ export interface McpBackend {
   pauseLive(worldId: string): Promise<unknown>
   setLiveSpeed(worldId: string, speed: number): Promise<unknown>
   getLiveView(worldId: string): Promise<unknown> | unknown
-  stopLive(worldId: string): boolean
-  getMcpStatus(): Record<string, unknown>
+  stopLive(worldId: string): Promise<unknown>
 }
 
 export interface McpToolAnnotations {
@@ -168,12 +165,94 @@ export const MCP_TOOLS: McpToolDefinition[] = [
     annotations: ReadOnly,
     run: async (args, b) => {
       const bundle = await b.loadWorld(args.worldId)
-      const characters = bundle.state.characters
+      const filtered = bundle.state.characters
         .filter((c) => !args.name || c.name.includes(args.name))
         .filter((c) => args.alive === undefined || c.state.alive === args.alive)
         .filter((c) => !args.importance || c.agent.importance === args.importance)
-        .slice(0, args.limit)
-      return { frontier: bundle.project.frontier, total: characters.length, characters }
+      return {
+        frontier: bundle.project.frontier,
+        total: filtered.length,
+        limit: args.limit,
+        characters: filtered.slice(0, args.limit)
+      }
+    }
+  }),
+  defineTool({
+    name: 'world_entities',
+    description: '按类别查询世界百科条目（区域/势力/体系/宝物）及其当前状态、归属与来源事件，支持名称筛选与分页。',
+    schema: z.object({
+      worldId,
+      kind: z.enum(['regions', 'factions', 'powerSystems', 'items']),
+      name: z.string().optional().describe('按名称模糊匹配'),
+      status: z.string().optional().describe('按状态精确匹配，如 ruined / destroyed / intact'),
+      limit: z.number().int().min(1).max(300).default(100),
+      offset: z.number().int().min(0).default(0)
+    }),
+    annotations: ReadOnly,
+    run: async (args, b) => {
+      const bundle = await b.loadWorld(args.worldId)
+      const all = bundle.state[args.kind]
+      const filtered = all
+        .filter((e) => !args.name || e.name.includes(args.name))
+        .filter((e) => !args.status || e.status === args.status)
+      return {
+        frontier: bundle.project.frontier,
+        kind: args.kind,
+        total: filtered.length,
+        offset: args.offset,
+        limit: args.limit,
+        entities: filtered.slice(args.offset, args.offset + args.limit)
+      }
+    }
+  }),
+  defineTool({
+    name: 'world_divine_commands',
+    description: '查看神谕原文、结构化解释、生效状态与关联事件，便于追溯上帝干预的因果。',
+    schema: z.object({
+      worldId,
+      status: z.enum(['pending', 'applied', 'failed', 'reverted']).optional(),
+      fromYear: z.number().int().optional(),
+      toYear: z.number().int().optional(),
+      limit: z.number().int().min(1).max(300).default(100)
+    }),
+    annotations: ReadOnly,
+    run: async (args, b) => {
+      const bundle = await b.loadWorld(args.worldId)
+      const filtered = bundle.commands
+        .filter((c) => !args.status || c.status === args.status)
+        .filter((c) => args.fromYear === undefined || c.year >= args.fromYear)
+        .filter((c) => args.toYear === undefined || c.year <= args.toYear)
+        .sort((a, c) => a.year - c.year || a.createdAt.localeCompare(c.createdAt))
+      return {
+        frontier: bundle.project.frontier,
+        total: filtered.length,
+        commands: filtered.slice(-args.limit)
+      }
+    }
+  }),
+  defineTool({
+    name: 'world_stats',
+    description: '查询世界/年度模型调用次数、Token 消耗与事件数统计，以及预算上限和自动暂停配置。',
+    schema: z.object({ worldId }),
+    annotations: ReadOnly,
+    run: async ({ worldId: id }, b) => {
+      const bundle = await b.loadWorld(id)
+      return {
+        frontier: bundle.project.frontier,
+        startYear: bundle.project.startYear,
+        stats: bundle.project.stats,
+        budgets: bundle.project.config.budgets,
+        autoPause: bundle.project.config.autoPause,
+        counts: {
+          characters: bundle.state.characters.length,
+          regions: bundle.state.regions.length,
+          factions: bundle.state.factions.length,
+          powerSystems: bundle.state.powerSystems.length,
+          items: bundle.state.items.length,
+          events: bundle.events.length,
+          divineCommands: bundle.commands.length
+        }
+      }
     }
   }),
   defineTool({
@@ -181,7 +260,10 @@ export const MCP_TOOLS: McpToolDefinition[] = [
     description: '查询模拟运行状态（空闲/运行中/暂停、当前前沿年份、待生效神谕数）。',
     schema: z.object({ worldId }),
     annotations: ReadOnly,
-    run: ({ worldId: id }, b) => b.getRunStatus(id)
+    run: async ({ worldId: id }, b) => {
+      const bundle = await b.loadWorld(id)
+      return b.getRunStatus(id, bundle)
+    }
   }),
   defineTool({
     name: 'world_snapshot',
@@ -223,39 +305,11 @@ export const MCP_TOOLS: McpToolDefinition[] = [
     run: ({ worldId: id }, b) => b.exportWorld(id)
   }),
   defineTool({
-    name: 'workspace_info',
-    description: '获取本地工作空间根目录与元数据。',
-    schema: z.object({}),
-    annotations: ReadOnly,
-    run: (_args, b) => b.getWorkspaceInfo()
-  }),
-  defineTool({
-    name: 'settings_get',
-    description: '获取当前模型接入配置（不含 API Key 明文）。',
-    schema: z.object({}),
-    annotations: ReadOnly,
-    run: (_args, b) => b.getPublicModelSettings()
-  }),
-  defineTool({
-    name: 'model_test',
-    description: '测试当前模型端点连通性并列出可用模型。',
-    schema: z.object({}),
-    annotations: ReadOnly,
-    run: (_args, b) => b.testModel()
-  }),
-  defineTool({
     name: 'parse_characters',
     description: '把一段或多段自然语言角色描述解析为结构化角色档案草稿（不创建世界）。',
     schema: z.object({ texts: z.array(z.string().min(1)).min(1).max(30) }),
     annotations: ReadOnly,
     run: ({ texts }, b) => b.parseCharacterTexts(texts)
-  }),
-  defineTool({
-    name: 'mcp_status',
-    description: '获取 MCP HTTP 服务运行状态、监听地址与工具数。',
-    schema: z.object({}),
-    annotations: ReadOnly,
-    run: (_args, b) => b.getMcpStatus()
   }),
   defineTool({
     name: 'live_view',
@@ -304,15 +358,22 @@ export const MCP_TOOLS: McpToolDefinition[] = [
   }),
   defineTool({
     name: 'world_config_update',
-    description: '更新世界模拟配置（起始年、种子、预算、自动暂停、演化强度、实时速度等）。',
-    schema: z.object({ worldId, config: SimulationConfigSchema.partial() }),
+    description: '更新世界模拟配置（种子、预算、自动暂停、演化强度、实时速度等；起始年与重演计数不可变）。',
+    schema: z.object({
+      worldId,
+      config: SimulationConfigPatchSchema.omit({ startYear: true, rerollCount: true })
+    }),
     run: ({ worldId: id, config }, b) => b.updateConfig(id, config as Record<string, unknown>)
   }),
   defineTool({
-    name: 'world_step',
-    description: '单步推进世界模拟一年。',
-    schema: z.object({ worldId }),
-    run: ({ worldId: id }, b) => b.advance(id, 1)
+    name: 'world_character_update',
+    description: '编辑在世角色档案（姓名、身份、性格、目标、Agent 温度/重要度/启停、寿元）；已故角色不可编辑。',
+    schema: z.object({
+      worldId,
+      characterId: z.string().min(1).describe('角色 ID（由 world_characters 获取）'),
+      patch: CharacterPatchSchema
+    }),
+    run: ({ worldId: id, characterId, patch }, b) => b.updateCharacter(id, characterId, patch as Record<string, unknown>)
   }),
   defineTool({
     name: 'world_advance',
@@ -355,19 +416,6 @@ export const MCP_TOOLS: McpToolDefinition[] = [
     description: '以「上帝视角」下达自然语言神谕，权威生效并生成 source=divine 事件；运行中排队到下一个年份边界。',
     schema: z.object({ worldId, text: z.string().min(1).max(4000) }),
     run: ({ worldId: id, text }, b) => b.enqueueDivine(id, text)
-  }),
-  defineTool({
-    name: 'settings_save',
-    description: '更新模型接入设置（API Key 经系统加密存储；留空 apiKey 表示保持不变）。',
-    schema: z.object({
-      provider: z.string().optional(),
-      baseURL: z.string().optional(),
-      model: z.string().optional(),
-      apiKey: z.string().optional(),
-      temperature: z.number().optional(),
-      maxTokens: z.number().int().optional()
-    }),
-    run: (patch, b) => b.saveModelSettings(patch as Record<string, unknown>)
   }),
   defineTool({
     name: 'live_start',
@@ -413,7 +461,7 @@ export async function callMcpTool(name: string, args: Record<string, unknown>, b
   if (!tool) throw new Error(`未知工具：${name}`)
   try {
     const data = await tool.execute(args, backend)
-    const text = typeof data === 'string' ? data : JSON.stringify(data, null, 2)
+    const text = typeof data === 'string' ? data : JSON.stringify(data ?? null, null, 2)
     return {
       content: [{ type: 'text', text }],
       ...(data && typeof data === 'object' && !Array.isArray(data)
@@ -448,14 +496,6 @@ export async function listMcpResources(backend: McpBackend): Promise<McpResource
       mimeType: 'application/json',
       ttlMs: 0,
       cacheScope: 'private'
-    },
-    {
-      uri: 'worldweaver://settings',
-      name: '模型设置',
-      description: '当前模型接入设置（不含密钥明文）',
-      mimeType: 'application/json',
-      ttlMs: 0,
-      cacheScope: 'private'
     }
   ]
   const worlds = await backend.listWorlds() as Array<{ id?: string; name?: string }>
@@ -475,7 +515,6 @@ export async function readMcpResource(uri: string, backend: McpBackend): Promise
 }> {
   const make = (text: string, mimeType = 'application/json') => ({ contents: [{ uri, mimeType, text }] })
   if (uri === 'worldweaver://worlds') return make(JSON.stringify(await backend.listWorlds(), null, 2))
-  if (uri === 'worldweaver://settings') return make(JSON.stringify(await backend.getPublicModelSettings(), null, 2))
   const match = /^worldweaver:\/\/worlds\/([^/]+)\/(overview|state|chronicle)$/.exec(uri)
   if (!match) throw new Error(`未知资源 URI：${uri}`)
   const [, worldId, kind] = match

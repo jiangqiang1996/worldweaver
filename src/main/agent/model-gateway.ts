@@ -19,7 +19,6 @@ export interface ModelSettings {
   model: string
   temperature?: number
   maxTokens?: number
-  taskModels?: Partial<Record<'actor' | 'narrator' | 'evolution' | 'divine' | 'summarizer' | 'writer', string>>
 }
 
 export interface PublicModelSettings extends Omit<ModelSettings, 'apiKey'> {
@@ -35,8 +34,7 @@ const DEFAULTS: Omit<ModelSettings, 'apiKey'> = {
   baseURL: 'https://api.deepseek.com',
   model: 'deepseek-chat',
   temperature: 0.8,
-  maxTokens: 900,
-  taskModels: {}
+  maxTokens: 900
 }
 
 function settingsFile(): string {
@@ -59,7 +57,7 @@ function isLoopbackEndpoint(baseURL: string): boolean {
 }
 
 /** 测试车道环境覆盖（仅当两项同时存在时生效；凭据仍只来自环境变量，不落盘）。 */
-function envModelOverride(): Partial<ModelSettings> | null {
+function envModelOverride(): Pick<ModelSettings, 'baseURL' | 'model' | 'apiKey'> | null {
   const baseURL = process.env.WORLDWEAVER_TEST_LLM_BASE_URL?.trim()
   const model = process.env.WORLDWEAVER_TEST_LLM_MODEL_ID?.trim()
   if (!baseURL || !model) return null
@@ -72,7 +70,7 @@ function envModelOverride(): Partial<ModelSettings> | null {
   }
 }
 
-export async function getModelSettings(): Promise<ModelSettings> {
+async function readStoredModelSettings(): Promise<ModelSettings> {
   const stored = await readJsonFile<Partial<StoredModelSettings>>(settingsFile())
   let apiKey = ''
   if (stored?.apiKeyCipher) {
@@ -83,13 +81,13 @@ export async function getModelSettings(): Promise<ModelSettings> {
     }
   }
   const { apiKeyCipher: _cipher, ...rest } = stored ?? {}
-  return {
-    ...DEFAULTS,
-    ...rest,
-    ...(envModelOverride() ?? {}),
-    apiKey: envModelOverride()?.apiKey ?? apiKey,
-    taskModels: { ...(rest.taskModels ?? {}) }
-  }
+  return { ...DEFAULTS, ...rest, apiKey }
+}
+
+export async function getModelSettings(): Promise<ModelSettings> {
+  const stored = await readStoredModelSettings()
+  const override = envModelOverride()
+  return override ? { ...stored, ...override } : stored
 }
 
 export async function getPublicModelSettings(): Promise<PublicModelSettings> {
@@ -98,19 +96,21 @@ export async function getPublicModelSettings(): Promise<PublicModelSettings> {
 
 /** 保存设置；传入空字符串 apiKey 表示清除，传入 undefined 表示保留原 Key。 */
 export async function saveModelSettings(input: Partial<ModelSettings> & { apiKey?: string }): Promise<PublicModelSettings> {
-  const current = await getModelSettings()
-  const next: ModelSettings = { ...current, ...input }
+  // 落盘必须基于磁盘设置，避免测试车道的 env 覆盖污染用户真实配置
+  const stored = await readStoredModelSettings()
+  const next: ModelSettings = { ...stored, ...input }
   if (input.apiKey !== undefined) next.apiKey = input.apiKey.trim()
   const { apiKey, ...rest } = next
-  const stored: StoredModelSettings = {
+  const file: StoredModelSettings = {
     ...rest,
     apiKeyCipher: apiKey ? encryptSecret(apiKey) : undefined
   }
-  await writeJsonAtomic(settingsFile(), stored)
-  currentSettingsCache = next
-  gateway?.dispose().catch(() => undefined)
-  gateway = createGateway(next)
-  return toPublicSettings(next)
+  await writeJsonAtomic(settingsFile(), file)
+  const effective: ModelSettings = { ...next, ...(envModelOverride() ?? {}) }
+  currentSettingsCache = effective
+  gateway?.dispose().catch((err) => console.warn('[model-gateway] 释放旧网关失败:', err instanceof Error ? err.message : String(err)))
+  gateway = createGateway(effective)
+  return toPublicSettings(effective)
 }
 
 // ---------- 文本补全与结构化输出 ----------
@@ -118,20 +118,35 @@ export interface CompletionOptions {
   system?: string
   temperature?: number
   maxTokens?: number
-  model?: string
+  /** 单次请求超时上限（毫秒）；实时对白等低延迟场景可用较短值避免阻塞世界时钟。 */
+  timeoutMs?: number
+}
+
+export interface GenerateJsonOptions<T> {
+  prompt: string
+  system?: string
+  schema: z.ZodType<T>
+  temperature?: number
+  maxTokens?: number
 }
 
 export interface ModelGateway {
+  /** 用户在设置页配置的全局默认温度；未被角色 Agent 覆盖时使用。 */
+  readonly defaultTemperature: number
   complete(prompt: string, opts?: CompletionOptions): Promise<{ text: string; tokens: number } | null>
-  generateJSON<T>(opts: {
-    prompt: string
-    system?: string
-    schema: z.ZodType<T>
-    temperature?: number
-    maxTokens?: number
-  }): Promise<{ data: T; tokens: number } | null>
+  generateJSON<T>(opts: GenerateJsonOptions<T>): Promise<{ data: T; tokens: number } | null>
   testConnection(): Promise<{ ok: boolean; message: string; models: string[] }>
   dispose(): Promise<void>
+}
+
+const DEFAULT_TIMEOUT_MS = 75_000
+
+/** 合并多个用户配置的温度：显式角色温度优先，多个角色取均值，全缺省时回退全局温度。 */
+export function resolveAgentTemperature(temperatures: Array<number | undefined>, fallback: number): number {
+  const valid = temperatures.filter((t): t is number => typeof t === 'number' && Number.isFinite(t) && t >= 0 && t <= 2)
+  if (!valid.length) return fallback
+  const avg = valid.reduce((sum, t) => sum + t, 0) / valid.length
+  return Math.round(avg * 100) / 100
 }
 
 let gateway: ModelGateway | null = null
@@ -146,6 +161,12 @@ function extractJsonObject(text: string): unknown {
   } catch {
     return null
   }
+}
+
+function looksRateLimited(text: string): boolean {
+  const low = text.toLowerCase()
+  return low.includes('429') || low.includes('rate limit') || low.includes('rate_limit')
+    || low.includes('freeusagelimiterror') || low.includes('usage limit') || low.includes('限流') || low.includes('速率限制')
 }
 
 function createGateway(settings: ModelSettings): ModelGateway {
@@ -181,11 +202,12 @@ function createGateway(settings: ModelSettings): ModelGateway {
       apiKey: settings.apiKey || 'anonymous'
     })
     const result = await generateText({
-      model: client(opts.model || settings.model),
+      model: client(settings.model),
       system: opts.system,
       prompt,
       temperature: opts.temperature ?? settings.temperature ?? 0.8,
-      maxOutputTokens: opts.maxTokens ?? settings.maxTokens ?? 900
+      maxOutputTokens: opts.maxTokens ?? settings.maxTokens ?? 900,
+      abortSignal: AbortSignal.timeout(opts.timeoutMs ?? DEFAULT_TIMEOUT_MS)
     })
     return { text: result.text ?? '', tokens: result.usage?.totalTokens ?? 0 }
   }
@@ -193,24 +215,36 @@ function createGateway(settings: ModelSettings): ModelGateway {
   /** 免密 OpenAI 兼容端点直连：不携带 Authorization 头，不依赖环境密钥。 */
   const completeAnonymous = async (prompt: string, opts: CompletionOptions) => {
     const url = `${normalizeBaseUrl(settings.baseURL)}/chat/completions`
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        model: opts.model || settings.model,
-        ...(opts.system ? { messages: [{ role: 'system', content: opts.system }, { role: 'user', content: prompt }] } : { messages: [{ role: 'user', content: prompt }] }),
-        temperature: opts.temperature ?? settings.temperature ?? 0.8,
-        max_tokens: opts.maxTokens ?? settings.maxTokens ?? 900
-      }),
-      signal: AbortSignal.timeout(120_000)
+    const payload = JSON.stringify({
+      model: settings.model,
+      ...(opts.system ? { messages: [{ role: 'system', content: opts.system }, { role: 'user', content: prompt }] } : { messages: [{ role: 'user', content: prompt }] }),
+      temperature: opts.temperature ?? settings.temperature ?? 0.8,
+      max_tokens: opts.maxTokens ?? settings.maxTokens ?? 900
     })
-    if (!res.ok) throw new Error(`HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`)
-    const body = await res.json() as {
-      choices?: Array<{ message?: { content?: string } }>
-      usage?: { total_tokens?: number }
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: payload,
+          signal: AbortSignal.timeout(opts.timeoutMs ?? DEFAULT_TIMEOUT_MS)
+        })
+        if (!res.ok) throw new Error(`HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`)
+        const body = await res.json() as {
+          choices?: Array<{ message?: { content?: string } }>
+          usage?: { total_tokens?: number }
+        }
+        const text = body.choices?.[0]?.message?.content ?? ''
+        return { text, tokens: body.usage?.total_tokens ?? 0 }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        // 429 / 5xx / 超时等瞬时故障做一次退避重试；确定性错误（4xx）立即降级
+        const transient = looksRateLimited(msg) || /HTTP 5\d\d|aborted|timeout|fetch failed/i.test(msg)
+        if (attempt === 1 || !transient) throw err
+        await new Promise((r) => setTimeout(r, looksRateLimited(msg) ? 3000 : 1200))
+      }
     }
-    const text = body.choices?.[0]?.message?.content ?? ''
-    return { text, tokens: body.usage?.total_tokens ?? 0 }
+    throw new Error('模型请求失败')
   }
 
   const complete = async (prompt: string, opts: CompletionOptions = {}) => {
@@ -220,7 +254,7 @@ function createGateway(settings: ModelSettings): ModelGateway {
       try {
         return await completeAnonymous(prompt, opts)
       } catch (err) {
-        console.warn('[model-gateway] 免密端点调用失败，降级为规则引擎:', err instanceof Error ? err.message : err)
+        console.warn('[model-gateway] 免密端点调用失败，降级为规则引擎:', err instanceof Error ? err.message : String(err))
         return null
       }
     }
@@ -230,7 +264,8 @@ function createGateway(settings: ModelSettings): ModelGateway {
         const out = await client.complete(prompt, {
           system: opts.system,
           temperature: opts.temperature ?? settings.temperature ?? 0.8,
-          maxTokens: opts.maxTokens ?? settings.maxTokens ?? 900
+          maxTokens: opts.maxTokens ?? settings.maxTokens ?? 900,
+          signal: AbortSignal.timeout(opts.timeoutMs ?? DEFAULT_TIMEOUT_MS)
         })
         if (out.text) return { text: out.text, tokens: out.tokens }
       } catch (err) {
@@ -246,35 +281,22 @@ function createGateway(settings: ModelSettings): ModelGateway {
   }
 
   return {
+    defaultTemperature: settings.temperature ?? DEFAULTS.temperature ?? 0.8,
     complete,
-    async generateJSON<T>(opts: {
-      prompt: string
-      system?: string
-      schema: z.ZodType<T>
-      temperature?: number
-      maxTokens?: number
-    }): Promise<{ data: T; tokens: number } | null> {
+    async generateJSON<T>(opts: GenerateJsonOptions<T>): Promise<{ data: T; tokens: number } | null> {
       const system = [
         opts.system ?? '你是严谨的 JSON 输出引擎。',
         '只输出一个合法 JSON 对象，不要输出 Markdown 代码围栏或任何解释。'
       ].join('\n')
-      let tokens = 0
-      for (let attempt = 0; attempt < 2; attempt++) {
-        const prompt = attempt === 0
-          ? opts.prompt
-          : `${opts.prompt}\n\n上一次输出不是合法 JSON 或字段不符合要求，请严格只输出合法 JSON 对象。`
-        const out = await complete(prompt, {
-          system,
-          temperature: attempt === 0 ? (opts.temperature ?? 0.3) : 0,
-          maxTokens: opts.maxTokens
-        })
-        if (!out) return null
-        tokens += out.tokens
-        const parsed = extractJsonObject(out.text)
-        const validated = opts.schema.safeParse(parsed)
-        if (validated.success) return { data: validated.data as T, tokens }
-      }
-      return null
+      const out = await complete(opts.prompt, {
+        system,
+        temperature: opts.temperature ?? settings.temperature ?? DEFAULTS.temperature ?? 0.8,
+        maxTokens: opts.maxTokens
+      })
+      if (!out) return null
+      const parsed = extractJsonObject(out.text)
+      const validated = opts.schema.safeParse(parsed)
+      return validated.success ? { data: validated.data, tokens: out.tokens } : null
     },
     async testConnection() {
       if (!settings.model) return { ok: false, message: '尚未配置模型名称', models: [] }
@@ -291,7 +313,9 @@ function createGateway(settings: ModelSettings): ModelGateway {
             const ids = (body.data ?? []).map((m) => m.id).filter((x): x is string => !!x)
             if (ids.length) models = ids
           }
-        } catch { /* 供应商不提供 /models 时保留当前模型名 */ }
+        } catch (err) {
+          console.info('[model-gateway] /models 不可用，沿用当前模型名:', err instanceof Error ? err.message : String(err))
+        }
       }
       // 推理型模型会先输出思考内容，maxTokens 过小会导致正文为空；留足 256 token。
       const out = await complete('请只回复 JSON：{"ok":true}', { system: '仅输出 JSON。', maxTokens: 256, temperature: 0 })
@@ -318,7 +342,7 @@ let currentSettingsCache: ModelSettings = { ...DEFAULTS, apiKey: '' }
 /** 每次编排启动/设置变更后刷新网关配置（热重载凭据与模型）。 */
 export async function refreshGateway(): Promise<ModelGateway> {
   currentSettingsCache = await getModelSettings()
-  gateway?.dispose().catch(() => undefined)
+  gateway?.dispose().catch((err) => console.warn('[model-gateway] 释放旧网关失败:', err instanceof Error ? err.message : String(err)))
   gateway = createGateway(currentSettingsCache)
   return gateway
 }
@@ -336,7 +360,10 @@ export function createModelPort(gw: ModelGateway): ModelPort {
         '只输出 JSON：{"proposals":[{"characterId":"...","action":"move|cultivate|social|explore|rest|attack|forge|trade|faction|idle","targetRegionId":"可选且必须相邻","targetCharacterId":"可选","text":"不超过30字的行动描述"}]}。'
       ].join('\n')
       const out = await gw.generateJSON({
-        prompt, schema: ActorDecisionsSchema, temperature: 0.7, maxTokens: 900
+        prompt,
+        schema: ActorDecisionsSchema,
+        temperature: resolveAgentTemperature(ctx.actors.map((a) => a.temperature), gw.defaultTemperature),
+        maxTokens: 900
       })
       if (!out) return null
       return { proposals: out.data.proposals, tokens: out.tokens }
@@ -353,7 +380,15 @@ export function createModelPort(gw: ModelGateway): ModelPort {
         `涉及角色：${who || '（无）'}`,
         '请只返回 JSON：{"title":"不超过24字的标题","summary":"一两句摘要","narrative":"150-300字的正文"}。'
       ].join('\n')
-      const out = await gw.generateJSON({ prompt, schema: NarratorResultSchema, temperature: 0.8, maxTokens: 1100 })
+      const out = await gw.generateJSON({
+        prompt,
+        schema: NarratorResultSchema,
+        temperature: resolveAgentTemperature(
+          req.participants.map((p) => p.agent?.temperature),
+          gw.defaultTemperature
+        ),
+        maxTokens: 1100
+      })
       if (out) return { ...out.data, tokens: out.tokens }
       return null
     },
@@ -384,6 +419,7 @@ const LlmCharacterFieldsSchema = z.object({
   age: z.number().optional(),
   appearance: z.string().optional(),
   identity: z.string().optional(),
+  lifespanYears: z.number().optional(),
   personality: z.array(z.string()).optional(),
   goals: z.array(z.string()).optional()
 })
@@ -398,7 +434,7 @@ export async function parseCharacterWithModel(
   const out = await gw.generateJSON({
     schema: LlmCharacterFieldsSchema,
     system: '你是角色档案解析器。只从用户原文抽取信息，不得编造原文没有的字段；只输出 JSON。',
-    prompt: `请从下面的一段话中抽取角色字段，输出 JSON：{"name":"","gender":"","age":0,"appearance":"","identity":"","personality":[],"goals":[]}。年龄输出数字，缺失字段省略。\n\n原文：${raw}`,
+    prompt: `请从下面的一段话中抽取角色字段，输出 JSON：{"name":"","gender":"","age":0,"appearance":"","identity":"","lifespanYears":0,"personality":[],"goals":[]}。年龄与寿元输出数字，缺失字段省略。\n\n原文：${raw}`,
     temperature: 0,
     maxTokens: 400
   })
@@ -412,6 +448,7 @@ export async function parseCharacterWithModel(
       age: typeof d.age === 'number' ? d.age : fallback.age,
       appearance: d.appearance ?? fallback.appearance,
       identity: d.identity ?? fallback.identity,
+      lifespanYears: typeof d.lifespanYears === 'number' ? d.lifespanYears : fallback.lifespanYears,
       personality: d.personality?.length ? d.personality : fallback.personality,
       goals: d.goals?.length ? d.goals : fallback.goals,
       definitionRaw: raw.trim()
