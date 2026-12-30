@@ -170,9 +170,13 @@ jobs:
             TAG="v${VERSION}-build.${GITHUB_RUN_NUMBER}"
             PRERELEASE_ARGS=(--prerelease)
           fi
-          # 重跑同一 run 时 release 可能已创建：改为补传/覆盖产物，保持幂等
+          # 重跑同一 run 时 release 可能已创建：补传/覆盖产物，保持幂等。
+          # 删除并重建同名 tag 时 GitHub 会把旧 Release 转为 draft，故显式重新公开并清除预发布标记。
           if gh release view "$TAG" > /dev/null 2>&1; then
             gh release upload "$TAG" --clobber release-assets/*
+            if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+              gh release edit "$TAG" --draft=false --prerelease=false
+            fi
           else
             gh release create "$TAG" \
               --target "$GITHUB_SHA" \
