@@ -27,10 +27,18 @@
     "test:e2e:real": "node scripts/test/real-model-e2e-lane.mjs",
     "test:e2e:real:check": "node scripts/test/real-model-e2e-lane.mjs --check",
     "test:watch": "node scripts/test/run-vitest.mjs",
-    "dist:dir": "electron-vite build && electron-builder --dir --publish never",
-    "dist:win": "electron-vite build && electron-builder --win nsis --publish never && electron-builder --win portable --publish never",
-    "dist:mac": "electron-vite build && electron-builder --mac --publish never",
-    "dist:linux": "electron-vite build && electron-builder --linux --publish never"
+    "dist": "node scripts/pack/dist.mjs",
+    "dist:dir": "node scripts/pack/dist.mjs --dir",
+    "dist:all": "node scripts/pack/dist.mjs all all",
+    "dist:win": "node scripts/pack/dist.mjs win",
+    "dist:win:all": "node scripts/pack/dist.mjs win all",
+    "dist:win:setup": "node scripts/pack/dist.mjs win setup",
+    "dist:win:portable": "node scripts/pack/dist.mjs win portable",
+    "dist:win:zip": "node scripts/pack/dist.mjs win zip",
+    "dist:mac": "node scripts/pack/dist.mjs mac",
+    "dist:mac:all": "node scripts/pack/dist.mjs mac all",
+    "dist:linux": "node scripts/pack/dist.mjs linux",
+    "dist:linux:all": "node scripts/pack/dist.mjs linux all"
   },
   "dependencies": {
     "@ai-sdk/openai": "^4.0.98",

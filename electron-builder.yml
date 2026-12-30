@@ -9,16 +9,28 @@ directories:
 files:
   - out/**/*
   - package.json
-  # 运行时不需要源码映射与类型声明，剔除后安装包体积减少约 30MB
+  # 运行时不需要源码映射、类型声明与测试/文档资源，减小安装包体积
   - "!**/*.map"
   - "!**/*.d.ts"
+  - "!node_modules/**/*.{md,markdown}"
+  - "!node_modules/**/{test,tests,__tests__,examples,docs,benchmark,benchmarks,coverage}/**"
 
 npmRebuild: false
+
+# Electron zip 从 npmmirror 下载（GitHub 直连不稳定），版本跟随 devDependencies.electron；
+# NSIS / winCodeSign 工具链走 electron-builder 本机缓存
+electronDownload:
+  mirror: https://npmmirror.com/mirrors/electron/
+
+# 仅打包中文 Electron locale，减少安装包体积与首次解包时间
+electronLanguages:
+  - zh-CN
 
 win:
   target:
     - nsis
     - portable
+    - zip
   artifactName: WorldWeaver-${version}-win-${arch}.${ext}
 
 mac:

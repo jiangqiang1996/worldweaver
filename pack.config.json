@@ -1,0 +1,94 @@
+{
+  "$comment": "全平台打包配置（参考 ink-mind：scripts/pack/dist.mjs 的唯一常量来源）。platforms 键即 CLI 平台参数；archFlags 展开 x64 + arm64 架构；flavors 映射 electron-builder target 列表；targetHosts 按目标声明允许构建的宿主 OS，dist.mjs 异宿主自动剔除并写日志、整平台无目标时按失败退出。无签名策略：不配置任何代码签名证书，macOS 仅使用 ad-hoc 重签（identity=-）以保证修改 app 包后可正常运行。",
+  "logDir": "logs",
+  "platforms": {
+    "win": {
+      "archFlags": [
+        "--x64",
+        "--arm64"
+      ],
+      "flavors": {
+        "all": [
+          "nsis",
+          "portable",
+          "zip"
+        ],
+        "setup": [
+          "nsis"
+        ],
+        "portable": [
+          "portable",
+          "zip"
+        ],
+        "zip": [
+          "zip"
+        ]
+      }
+    },
+    "mac": {
+      "archFlags": [
+        "--x64",
+        "--arm64"
+      ],
+      "targetHosts": {
+        "dmg": {
+          "hosts": [
+            "darwin"
+          ],
+          "reason": "electron-builder v26 的 mac 平台打包入口整体限 darwin 宿主"
+        },
+        "zip": {
+          "hosts": [
+            "darwin"
+          ],
+          "reason": "同 dmg：v26 的 mac 平台打包入口整体限 darwin 宿主"
+        }
+      },
+      "flavors": {
+        "all": [
+          "dmg",
+          "zip"
+        ],
+        "setup": [
+          "dmg"
+        ],
+        "portable": [
+          "zip"
+        ],
+        "zip": [
+          "zip"
+        ]
+      }
+    },
+    "linux": {
+      "archFlags": [
+        "--x64",
+        "--arm64"
+      ],
+      "targetHosts": {
+        "AppImage": {
+          "hosts": [
+            "linux"
+          ],
+          "reason": "appimage 工具链的 mksquashfs 仅带 linux 二进制，win/darwin 宿主 spawn ENOENT"
+        }
+      },
+      "flavors": {
+        "all": [
+          "AppImage",
+          "zip"
+        ],
+        "setup": [
+          "AppImage"
+        ],
+        "portable": [
+          "AppImage",
+          "zip"
+        ],
+        "zip": [
+          "zip"
+        ]
+      }
+    }
+  }
+}
