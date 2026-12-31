@@ -25,8 +25,12 @@ const {
   isLoopbackHost, isAllowedBindHost, DEFAULT_MCP_PORT
 } = await import('../../src/main/mcp/settings')
 const {
-  getModelSettings, getPublicModelSettings, saveModelSettings, refreshGateway
+  getModelSettings, getPublicModelSettings, refreshGateway
 } = await import('../../src/main/agent/model-gateway')
+const {
+  normalizeStoredSettings, applyProviderUpsert, applyGenerationDefaults,
+  writeStoredSettings, readStoredSettings, toPublicProvider, toProviderState
+} = await import('../../src/main/agent/provider-store')
 
 const ENV_KEYS = [
   'WORLDWEAVER_TEST_LLM_BASE_URL', 'WORLDWEAVER_TEST_LLM_MODEL_ID', 'WORLDWEAVER_TEST_LLM_API_KEY'
@@ -157,37 +161,47 @@ describe('MCP 设置项交叉约束：host × requireAuth × token × port', () 
   })
 })
 
-describe('模型设置数据流：加密保存、空值语义与环境变量覆盖', () => {
-  it('apiKey 的 undefined 保留、空串清除、trim 与温度/模型字段联动', async () => {
-    const first = await saveModelSettings({
-      provider: 'deepseek', baseURL: 'https://api.deepseek.com',
-      model: 'deepseek-chat', apiKey: '  sk-first  ', temperature: 0.2, maxTokens: 1200
-    })
-    expect(first.hasApiKey).toBe(true)
+describe('多供应商设置数据流：加密保存、空值语义、环境变量覆盖与零兼容', () => {
+  const providerInput = (apiKey?: string) => ({
+    id: 'deepseek', name: 'DeepSeek', api: 'openai-completions' as const,
+    baseURL: 'https://api.deepseek.com/v1', enabled: true,
+    models: [{ id: 'deepseek-chat' }], ...(apiKey !== undefined ? { apiKey } : {})
+  })
+
+  it('apiKey 的 undefined 保留、空串清除、trim 与温度/最大 Token 联动', async () => {
+    const first = await writeStoredSettings(applyGenerationDefaults(
+      applyProviderUpsert(normalizeStoredSettings(undefined), providerInput('  sk-first  ')),
+      { temperature: 0.2, maxTokens: 1200 }
+    ))
+    expect(toPublicProvider(first.providers[0]).hasApiKey).toBe(true)
     expect(first.temperature).toBe(0.2)
     expect(first.maxTokens).toBe(1200)
     const raw1 = await readFile(join(root, 'model-settings.json'), 'utf8')
     expect(raw1).not.toContain('sk-first')
-    expect(Buffer.from(JSON.parse(raw1).apiKeyCipher, 'base64').toString('utf8')).toBe('cipher:sk-first')
+    expect(Buffer.from(JSON.parse(raw1).providers[0].apiKeyCipher, 'base64').toString('utf8')).toBe('cipher:sk-first')
 
-    const second = await saveModelSettings({ model: 'deepseek-reasoner', temperature: 0.6 })
-    expect(second.hasApiKey).toBe(true)
-    expect(second.model).toBe('deepseek-reasoner')
+    // 不传 apiKey 时保留原密钥；生成参数独立更新
+    const second = await writeStoredSettings(applyGenerationDefaults(
+      applyProviderUpsert(first, providerInput()), { temperature: 0.6 }
+    ))
+    expect(toPublicProvider(second.providers[0]).hasApiKey).toBe(true)
     expect((await getModelSettings()).apiKey).toBe('sk-first')
+    expect((await getPublicModelSettings()).temperature).toBe(0.6)
     expect((await getPublicModelSettings()).hasApiKey).toBe(true)
 
-    const third = await saveModelSettings({ apiKey: '' })
-    expect(third.hasApiKey).toBe(false)
+    const third = await writeStoredSettings(applyProviderUpsert(second, providerInput('')))
+    expect(toPublicProvider(third.providers[0]).hasApiKey).toBe(false)
     const raw3 = JSON.parse(await readFile(join(root, 'model-settings.json'), 'utf8'))
-    expect(raw3.apiKeyCipher).toBeUndefined()
+    expect(raw3.providers[0].apiKeyCipher).toBeUndefined()
     expect((await getModelSettings()).apiKey).toBe('')
   })
 
   it('环境变量覆盖仅影响运行时网关，保存其它设置不应把测试覆盖值写回磁盘', async () => {
-    await saveModelSettings({
-      provider: 'deepseek', baseURL: 'https://user-real.example/v1',
-      model: 'user-real-model', apiKey: 'sk-user-real'
-    })
+    await writeStoredSettings(applyProviderUpsert(normalizeStoredSettings(undefined), {
+      id: 'custom', name: 'Custom', api: 'openai-completions',
+      baseURL: 'https://user-real.example/v1', apiKey: 'sk-user-real',
+      enabled: true, models: [{ id: 'user-real-model' }]
+    }))
     process.env.WORLDWEAVER_TEST_LLM_BASE_URL = 'http://127.0.0.1:3425/v1'
     process.env.WORLDWEAVER_TEST_LLM_MODEL_ID = 'commandcode/stealth/crux-alpha:free'
 
@@ -195,24 +209,42 @@ describe('模型设置数据流：加密保存、空值语义与环境变量覆�
     expect(effective.baseURL).toBe('http://127.0.0.1:3425/v1')
     expect(effective.model).toBe('commandcode/stealth/crux-alpha:free')
     expect(effective.apiKey).toBe('')
-    expect((await refreshGateway())).toBeTruthy()
+    expect(await refreshGateway()).toBeTruthy()
 
     // 仅调整温度，磁盘上的用户自定义端点/模型/密钥应保持不变
-    await saveModelSettings({ temperature: 0.4 })
+    await writeStoredSettings(applyGenerationDefaults(await readStoredSettings(), { temperature: 0.4 }))
     const stored = JSON.parse(await readFile(join(root, 'model-settings.json'), 'utf8'))
-    expect(stored.baseURL).toBe('https://user-real.example/v1')
-    expect(stored.model).toBe('user-real-model')
-    expect(Buffer.from(stored.apiKeyCipher, 'base64').toString('utf8')).toBe('cipher:sk-user-real')
+    expect(stored.providers.some((p: any) => p.baseURL === 'https://user-real.example/v1')).toBe(true)
+    expect(stored.providers.some((p: any) => p.models.some((m: any) => m.id === 'user-real-model'))).toBe(true)
+    expect(Buffer.from(stored.providers.find((p: any) => p.id === 'custom').apiKeyCipher, 'base64').toString('utf8'))
+      .toBe('cipher:sk-user-real')
     expect((await getModelSettings()).temperature).toBe(0.4)
   })
 
-  it('safeStorage 不可用时写入密钥失败且不破坏原有设置文件', async () => {
-    await saveModelSettings({ model: 'keep-model', apiKey: 'sk-keep' })
+  it('safeStorage 不可用时写入新密钥失败且不破坏原有设置文件', async () => {
+    await writeStoredSettings(applyProviderUpsert(normalizeStoredSettings(undefined), providerInput('sk-keep')))
     electronState.encryptionAvailable = false
-    await expect(saveModelSettings({ apiKey: 'sk-new' }))
+    await expect(writeStoredSettings(applyProviderUpsert(await readStoredSettings(), providerInput('sk-new'))))
       .rejects.toThrow('系统加密存储不可用')
     const stored = JSON.parse(await readFile(join(root, 'model-settings.json'), 'utf8'))
-    expect(Buffer.from(stored.apiKeyCipher, 'base64').toString('utf8')).toBe('cipher:sk-keep')
-    expect(stored.model).toBe('keep-model')
+    expect(Buffer.from(stored.providers[0].apiKeyCipher, 'base64').toString('utf8')).toBe('cipher:sk-keep')
+  })
+
+  it('旧版单供应商配置拒绝解析并直接重建为当前默认格式，不迁移旧字段', async () => {
+    const legacy = {
+      provider: 'deepseek', baseURL: 'https://api.deepseek.com/v1',
+      model: 'deepseek-chat', apiKeyCipher: 'cipher:legacy'
+    }
+    expect(() => normalizeStoredSettings(legacy)).toThrow('零兼容策略，不迁移旧配置')
+    await writeFile(join(root, 'model-settings.json'), JSON.stringify(legacy), 'utf8')
+
+    const rebuilt = await readStoredSettings()
+    expect(rebuilt.providers).toHaveLength(1)
+    expect(rebuilt.providers[0].apiKeyCipher).toBeUndefined()
+    expect(toProviderState(rebuilt).notice).toContain('已按当前格式重建')
+    const raw = JSON.parse(await readFile(join(root, 'model-settings.json'), 'utf8'))
+    expect(raw.providers).toHaveLength(1)
+    expect(raw.provider).toBeUndefined()
+    expect(raw.apiKeyCipher).toBeUndefined()
   })
 })

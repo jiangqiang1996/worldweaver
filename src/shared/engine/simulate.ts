@@ -17,6 +17,7 @@ import {
   powerScore, realmName, realmRank, relationsList
 } from './selectors'
 import { executeDivine, type DivineExecution } from './divine'
+import type { DivineAnalysis } from '../schema'
 import { effectiveLifespan, isAcquainted, isKin, planBirth } from './lineage'
 
 export interface PendingDivine {
@@ -45,6 +46,9 @@ export interface ActionContext {
     name: string
     identity: string
     personality: string[]
+    /** 当前内心想法与善恶倾向；神谕/设定改写后即时进入角色决策上下文。 */
+    mindset?: string
+    moral?: string
     goals: string[]
     realm: string
     locationRegionId?: string
@@ -64,6 +68,13 @@ export interface DivineContext {
   state: WorldState
 }
 
+/** 独立神谕代理的调用入参（与决策/叙事代理隔离）。 */
+export interface DivineAnalysisContext extends DivineContext {
+  eventId?: string
+  /** 助手联网搜索得到的参考资料，仅注入神谕分析代理，不写入神谕原文。 */
+  extraContext?: string
+}
+
 /** 模型端口：主进程用 DeepSeek Harness / AI SDK 实现；测试与离线用规则引擎兜底（不传 model）。 */
 export interface ModelPort {
   decideActions?(ctx: ActionContext): Promise<{ proposals: ActorProposal[]; tokens?: number } | null>
@@ -73,8 +84,8 @@ export interface ModelPort {
     narrative?: string
     tokens?: number
   } | null>
-  /** 规则解析器无法识别神谕时，交由模型归一为可执行陈述；仍由 executeDivine 权威结算。 */
-  divineText?(ctx: DivineContext): Promise<{ text: string; interpretation: string; tokens?: number } | null>
+  /** 独立代理逐角色分析神谕影响与认知边界；仍由 executeDivine 权威归约。 */
+  divineAnalyze?(ctx: DivineAnalysisContext): Promise<{ analysis: DivineAnalysis; tokens?: number } | null>
 }
 
 export interface SimYearInput {
@@ -220,50 +231,25 @@ export async function simulateYear(input: SimYearInput): Promise<SimYearResult> 
     return []
   }
 
-  // ---- 1. 神谕阶段：最早安全点（年度事务开头），权威生效 ----
+  // ---- 1. 神谕阶段：最早安全点（年度事务开头），独立代理逐角色分析后权威生效 ----
   for (const cmd of input.divine ?? []) {
     const eventId = idGen('evt')
     const dseq = seq + 1
-    let exec = executeDivine(draft, cmd.rawText, cmd.commandId, {
-      worldId,
-      year,
-      sequence: dseq,
-      eventId,
-      idGen
-    })
-    // 规则解析器未能识别时，尝试由模型归一为可执行陈述；解释信息随神谕留痕。
-    if (!exec.ok && model?.divineText) {
+    const dctx = { worldId, year, sequence: dseq, eventId, idGen }
+    let agentAnalysis: DivineAnalysis | undefined
+    if (model?.divineAnalyze) {
       try {
-        const mapped = await model.divineText({ year, rawText: cmd.rawText, state: draft })
+        const analyzed = await model.divineAnalyze({ year, rawText: cmd.rawText, state: draft, eventId })
         calls += 1
-        if (mapped?.tokens) tokensUsed += mapped.tokens
-        if (mapped?.text) {
-          const retry = executeDivine(draft, mapped.text, cmd.commandId, {
-            worldId,
-            year,
-            sequence: dseq,
-            eventId,
-            idGen
-          })
-          if (retry.ok) {
-            const intent = retry.intent
-            if (intent) {
-              intent.interpretation = `${mapped.interpretation || '模型解析'}（原文：${cmd.rawText}）`
-            }
-            if (retry.event) {
-              retry.event.summary = intent?.interpretation ?? retry.event.summary
-              retry.event.narrative = `${cmd.rawText}\n\n${retry.event.narrative || mapped.interpretation}`
-            }
-            exec = retry
-          }
-        } else {
-          modelFailures += 1
-        }
+        if (analyzed?.tokens) tokensUsed += analyzed.tokens
+        if (analyzed?.analysis) agentAnalysis = analyzed.analysis
+        else modelFailures += 1
       } catch {
-        // 模型不可用：保留规则解析结果与明确错误，不静默吞掉神谕
+        // 独立代理不可用：离线规则分析器兜底，任何神谕仍权威生效且留痕
         modelFailures += 1
       }
     }
+    const exec = executeDivine(draft, cmd.rawText, cmd.commandId, { ...dctx, analysis: agentAnalysis })
     divineResults.push(exec)
     if (exec.ok && exec.event) {
       draft = exec.state
@@ -375,6 +361,8 @@ export async function simulateYear(input: SimYearInput): Promise<SimYearResult> 
           name: ch.name,
           identity: ch.profile.identity ?? '',
           personality: ch.personality,
+          mindset: ch.mindset,
+          moral: ch.moral,
           goals: ch.goals.map((g) => g.text),
           realm: realmName(ch, draft),
           locationRegionId: ch.locationRegionId,

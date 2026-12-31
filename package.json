@@ -38,7 +38,8 @@
     "dist:mac": "node scripts/pack/dist.mjs mac",
     "dist:mac:all": "node scripts/pack/dist.mjs mac all",
     "dist:linux": "node scripts/pack/dist.mjs linux",
-    "dist:linux:all": "node scripts/pack/dist.mjs linux all"
+    "dist:linux:all": "node scripts/pack/dist.mjs linux all",
+    "icon:generate": "node scripts/pack/generate-icon.mjs"
   },
   "dependencies": {
     "@ai-sdk/openai": "^4.0.98",

@@ -1,6 +1,7 @@
 // 渲染层 IPC 唯一入口：只调用 preload 暴露的白名单 API，统一解包 IpcResult。
 import type { IpcResult } from '../shared/schema'
 import type { WorldWeaverApi } from '../preload/api'
+import type { ProviderInput } from '../shared/provider'
 
 async function unwrap<T>(promise: Promise<IpcResult<T> | undefined>): Promise<T> {
   const res = await promise
@@ -21,8 +22,19 @@ export const api = {
   },
   settings: {
     get: () => unwrap(window.worldweaver.settings.get()),
-    save: (payload: Record<string, unknown>) => unwrap(window.worldweaver.settings.save(payload)),
-    testModel: () => unwrap(window.worldweaver.settings.testModel())
+    testModel: (payload?: { providerId?: string; modelId?: string }) => unwrap(window.worldweaver.settings.testModel(payload))
+  },
+  providers: {
+    get: () => unwrap(window.worldweaver.providers.get()),
+    // Vue 响应式代理无法被 Electron 结构化克隆；统一序列化为纯 JSON 后再跨 IPC 传递
+    save: (payload: ProviderInput) =>
+      unwrap(window.worldweaver.providers.save(JSON.parse(JSON.stringify(payload)) as ProviderInput)),
+    delete: (id: string) => unwrap(window.worldweaver.providers.delete({ id })),
+    setEnabled: (id: string, enabled: boolean) => unwrap(window.worldweaver.providers.setEnabled({ id, enabled })),
+    discoverModels: (providerId: string) => unwrap(window.worldweaver.providers.discoverModels({ providerId })),
+    setDefaultModel: (defaultModelId: string | null) => unwrap(window.worldweaver.providers.setDefaultModel({ defaultModelId })),
+    setGenerationDefaults: (payload: { temperature?: number; maxTokens?: number }) =>
+      unwrap(window.worldweaver.providers.setGenerationDefaults(payload))
   },
   worlds: {
     list: () => unwrap(window.worldweaver.worlds.list()),
@@ -47,7 +59,19 @@ export const api = {
     chronicle: (worldId: string, options: Record<string, unknown> = {}) => unwrap(window.worldweaver.worlds.chronicle({ worldId, options })),
     chapter: (worldId: string, fromYear: number, toYear: number, style?: string) =>
       unwrap(window.worldweaver.worlds.chapter({ worldId, fromYear, toYear, style })),
-    parseCharacters: (texts: string[]) => unwrap(window.worldweaver.worlds.parseCharacters({ texts }))
+    parseCharacters: (texts: string[]) => unwrap(window.worldweaver.worlds.parseCharacters({ texts })),
+    parseDraft: (text: string, currentDraft?: import('../shared/engine/world-parse').WorldDraft) =>
+      unwrap(window.worldweaver.worlds.parseDraft({ text, currentDraft })),
+    createFromText: (text: string, draft?: import('../shared/engine/world-parse').WorldDraft) =>
+      unwrap(window.worldweaver.worlds.createFromText({ text, draft }))
+  },
+  assistant: {
+    send: (payload: Parameters<WorldWeaverApi['assistant']['send']>[0]) => unwrap(window.worldweaver.assistant.send(payload)),
+    abort: (payload: Parameters<WorldWeaverApi['assistant']['abort']>[0]) =>
+      unwrap(window.worldweaver.assistant.abort(payload)),
+    history: (payload: Parameters<WorldWeaverApi['assistant']['history']>[0]) => unwrap(window.worldweaver.assistant.history(payload)),
+    newSession: (payload: Parameters<WorldWeaverApi['assistant']['newSession']>[0]) => unwrap(window.worldweaver.assistant.newSession(payload)),
+    webSearch: (payload: Parameters<WorldWeaverApi['assistant']['webSearch']>[0]) => unwrap(window.worldweaver.assistant.webSearch(payload))
   },
   live: {
     start: (worldId: string, speed?: number) => unwrap(window.worldweaver.live.start({ worldId, speed })),

@@ -57,14 +57,16 @@ describe('年度模拟自动暂停信号与确定性', () => {
     expect(two.events.length).toBeGreaterThan(0) // 降级后仍由规则引擎完成年度事务
   })
 
-  it('模型神谕归一化失败计入 modelFailures，并明确记录神谕原文解析失败', async () => {
+  it('独立神谕代理不可用时离线规则兜底，任意内容仍权威生效并留痕', async () => {
     const { state, config } = fixture()
     const res = await simulateYear({
-      ...input(state, config, START + 1, { divineText: async () => null }),
-      divine: [{ commandId: 'cmd_fail', rawText: '嗯嗯啊啊也许大概可能', createdAt: '2026-01-01T00:00:00.000Z' }]
+      ...input(state, config, START + 1, { divineAnalyze: async () => null }),
+      divine: [{ commandId: 'cmd_any', rawText: '嗯嗯啊啊也许大概可能', createdAt: '2026-01-01T00:00:00.000Z' }]
     })
     expect(res.modelFailures).toBe(1)
-    expect(res.failedDivine).toEqual([expect.objectContaining({ commandId: 'cmd_fail' })])
+    expect(res.failedDivine).toEqual([])
+    expect(res.appliedCommandIds).toEqual(['cmd_any'])
+    expect(res.events.some((e) => e.source === 'divine' && e.narrative.includes('嗯嗯啊啊也许大概可能'))).toBe(true)
     expect(res.autoPauseReasons).not.toContain('modelFailure')
   })
 

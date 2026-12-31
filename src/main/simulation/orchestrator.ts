@@ -3,7 +3,7 @@
 import { randomBytes } from 'node:crypto'
 import { join } from 'node:path'
 import { readJsonFile } from '../storage/atomic'
-import type { Character, CharacterPatch, DivineCommand, ProjectMeta, SimulationConfig, WorldEvent, WorldState } from '../../shared/schema'
+import type { Character, CharacterPatch, DivineAnalysis, DivineCommand, ProjectMeta, SimulationConfig, WorldEvent, WorldState } from '../../shared/schema'
 import { CharacterPatchSchema, ProjectMetaSchema, SimulationConfigSchema, SnapshotSchema } from '../../shared/schema'
 import { createProject } from '../../shared/engine/world'
 import { simulateYear, type PendingDivine } from '../../shared/engine/simulate'
@@ -22,14 +22,17 @@ import {
   type WorldBundle, type WorldSummary, type WorkspaceMeta
 } from '../storage/workspace'
 import {
-  getGateway, refreshGateway, createModelPort, parseCharacterWithModel,
+  getGateway, refreshGateway, createModelPort, parseCharacterWithModel, parseWorldDraftWithModel,
   resolveAgentTemperature, type ModelGateway
 } from '../agent/model-gateway'
+import type { WorldDraft } from '../../shared/engine/world-parse'
 import type { McpStatusPush } from '../mcp/settings'
 
 export type PushEvent =
   | { type: 'mcp:status'; status: McpStatusPush }
   | { type: 'world:updated'; worldId: string; reason: string; message?: string }
+  | { type: 'assistant:chunk'; scope: 'global' | 'project'; worldId?: string; sessionId: string; messageId: string; text: string }
+  | { type: 'assistant:done'; scope: 'global' | 'project'; worldId?: string; sessionId: string; messageId: string }
   | {
       type: 'sim:progress'
       worldId: string
@@ -176,20 +179,7 @@ export class SimulationOrchestrator {
         parsed.push({ ...item.character, definitionRaw: item.raw })
       } else {
         const { fields } = await parseCharacterWithModel(item.raw, gw)
-        const draft = parseCharacterText(item.raw)
-        draft.name = fields.name || draft.name
-        draft.profile = {
-          ...draft.profile,
-          gender: fields.gender ?? draft.profile.gender,
-          age: fields.age ?? draft.profile.age,
-          appearance: fields.appearance ?? draft.profile.appearance,
-          identity: fields.identity ?? draft.profile.identity
-        }
-        if (fields.lifespanYears) draft.state = { ...draft.state, lifespanYears: fields.lifespanYears }
-      if (fields.personality.length) draft.personality = fields.personality
-        if (fields.goals.length) draft.goals = fields.goals.map(text => ({ text, priority: 1 }))
-        draft.definitionRaw = item.raw
-        parsed.push(draft)
+        parsed.push(mergeCharacterFields(item.raw, fields))
       }
     }
     const characters = normalizeCharacters(
@@ -209,6 +199,22 @@ export class SimulationOrchestrator {
     await createWorld(this.root, project)
     this.emit({ type: 'world:updated', worldId: id, reason: 'created' })
     return this.loadWorld(id)
+  }
+
+  /** 自然语言 -> 结构化世界草案（模型优先，离线规则兜底）。 */
+  async parseWorldDraft(text: string, currentDraft?: WorldDraft): Promise<{ draft: WorldDraft; usedModel: boolean }> {
+    return parseWorldDraftWithModel(text, getGateway() ?? undefined, currentDraft)
+  }
+
+  /** 由自然语言（或已确认草案）直接创建新故事 / 新世界。 */
+  async createWorldFromText(text: string, draft?: WorldDraft): Promise<WorldBundle> {
+    const resolved = draft ?? (await this.parseWorldDraft(text)).draft
+    return this.createWorld({
+      name: resolved.name,
+      setting: resolved.setting,
+      characters: resolved.characters.map((item) => ({ raw: item.raw, character: item.character as Record<string, unknown> })),
+      config: { startYear: resolved.startYear, narrativeStyle: resolved.narrativeStyle }
+    })
   }
 
   async deleteWorld(worldId: string): Promise<void> {
@@ -296,8 +302,8 @@ export class SimulationOrchestrator {
         '只输出 JSON 字符串数组，例如 ["「……」","「……」"]，不要任何解释。',
         `世界基调：${rt.project.config.narrativeStyle}｜地点：${ctx.regionName}｜时间：${ctx.dateLabel}`,
         `话题：${ctx.topic}｜好感度：${ctx.affinity}${ctx.sameFaction ? '｜同门' : ''}`,
-        `角色甲：${ctx.a.name}｜${ctx.a.definitionRaw || ctx.a.profile.identity || ''}｜性格：${ctx.a.personality.join('、') || '未定'}`,
-        `角色乙：${ctx.b.name}｜${ctx.b.definitionRaw || ctx.b.profile.identity || ''}｜性格：${ctx.b.personality.join('、') || '未定'}`,
+        `角色甲：${ctx.a.name}｜${ctx.a.definitionRaw || ctx.a.profile.identity || ''}｜性格：${ctx.a.personality.join('、') || '未定'}｜内心：${ctx.a.mindset || '未定'}（${ctx.a.moral ?? '中立'}）`,
+        `角色乙：${ctx.b.name}｜${ctx.b.definitionRaw || ctx.b.profile.identity || ''}｜性格：${ctx.b.personality.join('、') || '未定'}｜内心：${ctx.b.mindset || '未定'}（${ctx.b.moral ?? '中立'}）`,
         `相识状态：${ctx.acquainted ? '旧识' : '素昧平生'}（请据此选择称呼与语气）`
       ].join('\n')
       const out = await gw.complete(prompt, {
@@ -536,7 +542,7 @@ export class SimulationOrchestrator {
             type: 'sim:progress', worldId: rt.worldId, currentYear: year, targetYear: year,
             runState: 'running', events: deltaEvents, tokensUsed
           })
-          this.emit({ type: 'world:updated', worldId: rt.worldId, reason: 'live:year', message: `实时世界已跨入第 ${year + 1} 年` })
+          this.emit({ type: 'world:updated', worldId: rt.worldId, reason: 'live:year', message: `实时世界已跨入第 ${year} 年` })
 
           // 自动暂停 / 预算熔断（统计账本已累计本年全部对白与结算 token）
           const budget = budgetPause({
@@ -588,7 +594,7 @@ export class SimulationOrchestrator {
   }
 
   /** god input：空闲时在当前年份立即权威生效；运行中排队到最早年份边界并暂停。 */
-  async enqueueDivine(worldId: string, text: string): Promise<{ applied: boolean; queued: boolean; message: string }> {
+  async enqueueDivine(worldId: string, text: string, extraContext?: string): Promise<{ applied: boolean; queued: boolean; message: string }> {
     const trimmed = text.trim()
     if (!trimmed) return { applied: false, queued: false, message: '神谕内容不能为空' }
     if (this.lives.get(worldId)?.live.running) {
@@ -611,7 +617,7 @@ export class SimulationOrchestrator {
       this.emit({ type: 'world:updated', worldId, reason: 'divine:queued', message: '神谕已入队，将在当前年份结算边界生效并自动暂停。' })
       return { applied: false, queued: true, message: '神谕已入队，将在当前年份结算后生效。' }
     }
-    const result = await this.applyDivineNow(bundle, cmd)
+    const result = await this.applyDivineNow(bundle, cmd, extraContext)
     if (result.ok) {
       this.emit({ type: 'world:updated', worldId, reason: 'divine:applied', message: result.command.intent?.interpretation })
       return { applied: true, queued: false, message: result.command.intent?.interpretation ?? '神谕已生效。' }
@@ -621,18 +627,18 @@ export class SimulationOrchestrator {
   }
 
   /** 空闲年份立即执行神谕并更新当年快照（不推进前沿）。 */
-  private async applyDivineNow(bundle: WorldBundle, cmd: DivineCommand): Promise<{ ok: boolean; command: DivineCommand }> {
+  private async applyDivineNow(bundle: WorldBundle, cmd: DivineCommand, extraContext?: string): Promise<{ ok: boolean; command: DivineCommand }> {
     const { project, state } = bundle
     const year = project.frontier
     if (year < project.startYear) {
       // 尚未开始模拟（frontier = startYear-1），神谕作用于起始年前的状态；
       // 以起始年作为生效年份，同时推进前沿到起始年，确保事件与快照一致。
-      return this.applyDivineAsYear(bundle, cmd, project.startYear)
+      return this.applyDivineAsYear(bundle, cmd, project.startYear, extraContext)
     }
-    return this.applyDivineAsYear(bundle, cmd, year)
+    return this.applyDivineAsYear(bundle, cmd, year, extraContext)
   }
 
-  private async applyDivineAsYear(bundle: WorldBundle, cmd: DivineCommand, year: number): Promise<{ ok: boolean; command: DivineCommand }> {
+  private async applyDivineAsYear(bundle: WorldBundle, cmd: DivineCommand, year: number, extraContext?: string): Promise<{ ok: boolean; command: DivineCommand }> {
     const { project } = bundle
     const state: WorldState = structuredClone(bundle.state)
     const watermark = computeIdWatermark(
@@ -640,47 +646,32 @@ export class SimulationOrchestrator {
       bundle.events
     )
     const idGen = createIdGenerator(watermark)
-    const eventId = idGen('evt')
     const sequence = bundle.events.reduce((m, e) => Math.max(m, e.sequence), 0) + 1
-    let exec = executeDivine(state, cmd.rawText, cmd.id, {
+    // 事件 ID 与 sequence 一一对应（同 simulateYear），避免与既有事件重号导致记忆串扰
+    const eventId = `evt_${sequence}`
+    let divineTokens = 0
+    let divineCalls = 0
+    let analysis: DivineAnalysis | undefined
+    const gw = getGateway()
+    const port = gw ? createModelPort(gw) : undefined
+    if (port?.divineAnalyze) {
+      try {
+        const analyzed = await port.divineAnalyze({ year, rawText: cmd.rawText, state, eventId, extraContext })
+        divineCalls = 1
+        divineTokens = analyzed?.tokens ?? 0
+        if (analyzed?.analysis) analysis = analyzed.analysis
+      } catch (err) {
+        console.warn('[WorldWeaver] 独立神谕代理不可用，离线规则分析器兜底:', err instanceof Error ? err.message : String(err))
+      }
+    }
+    const exec = executeDivine(state, cmd.rawText, cmd.id, {
       worldId: project.id,
       year,
       sequence,
       eventId,
-      idGen
+      idGen,
+      analysis
     })
-    let divineTokens = 0
-    let divineCalls = 0
-    const gw = getGateway()
-    const port = gw ? createModelPort(gw) : undefined
-    if (!exec.ok && port?.divineText) {
-      try {
-        const mapped = await port.divineText({ year, rawText: cmd.rawText, state })
-        divineCalls = 1
-        divineTokens = mapped?.tokens ?? 0
-        if (mapped?.text) {
-          const retry = executeDivine(state, mapped.text, cmd.id, {
-            worldId: project.id,
-            year,
-            sequence,
-            eventId,
-            idGen
-          })
-          if (retry.ok) {
-            if (retry.intent) {
-              retry.intent.interpretation = `${mapped.interpretation || '模型解析'}（原文：${cmd.rawText}）`
-            }
-            if (retry.event) {
-              retry.event.summary = retry.intent?.interpretation ?? retry.event.summary
-              retry.event.narrative = `${cmd.rawText}\n\n${retry.event.narrative || mapped.interpretation}`
-            }
-            exec = retry
-          }
-        }
-      } catch (err) {
-        console.warn('[WorldWeaver] 神谕模型归一化失败，保留规则解析结果:', err instanceof Error ? err.message : String(err))
-      }
-    }
     const frontierSnap = SnapshotSchema.safeParse(
       await readJsonFile<unknown>(join(this.root, 'worlds', project.id, 'snapshots', `${project.frontier}.json`))
     )
@@ -690,8 +681,7 @@ export class SimulationOrchestrator {
     const rngState = frontierSnap.success ? frontierSnap.data.rngState : String(fallbackRng.getState())
 
     if (!exec.ok || !exec.event) {
-      // 失败神谕同样留痕（原文 + 失败原因），但不改动世界状态、事件与前沿年份。
-      // 尚未推进前沿时（frontier = startYear - 1），失败记录归入当前前沿年份，避免被 loadWorld 当作未来日志清除。
+      // 仅空内容或引擎级异常才失败；原文同样留痕，不改动世界状态、事件与前沿年份。
       const failed: DivineCommand = { ...cmd, status: 'failed', year: project.frontier, error: exec.error }
       await commitYear(this.root, project.id, {
         project,
@@ -727,7 +717,8 @@ export class SimulationOrchestrator {
     const bundle = await loadWorld(this.root, worldId)
     const run = this.getRun(worldId, bundle)
     if (run.runState === 'running') throw new Error('该世界正在模拟中，请先等待或暂停。')
-    const targetYear = Math.min(bundle.project.frontier + Math.max(1, years), bundle.project.frontier + 500)
+    const delta = Number.isFinite(years) ? Math.floor(years) : 1
+    const targetYear = bundle.project.frontier + Math.max(1, delta)
     run.runState = 'running'
     run.cancelRequested = false
     run.pauseRequested = false
@@ -977,12 +968,17 @@ export class SimulationOrchestrator {
     const events = bundle.events.filter((e) => e.year >= opts.fromYear && e.year <= opts.toYear)
       .sort((a, b) => a.year - b.year || a.sequence - b.sequence)
     if (events.length === 0) return { text: '所选年份区间尚无事件。', usedModel: false }
-    const summary = events.map((e) => `第${e.year}年：${e.title}——${e.summary}`).join('\n')
+    // 控制提示词规模：推理型真实模型在超长事件摘要上容易超时，按重要度取前 40 条并截断摘要，仍按时间顺序交付
+    const selected = [...events]
+      .sort((a, b) => b.importance - a.importance || a.year - b.year || a.sequence - b.sequence)
+      .slice(0, 40)
+      .sort((a, b) => a.year - b.year || a.sequence - b.sequence)
+    const summary = selected.map((e) => `第${e.year}年：${e.title}——${e.summary.slice(0, 160)}`).join('\n').slice(0, 6000)
     const gw = getGateway()
     if (!gw) return { text: summary, usedModel: false }
     const out = await gw.complete(
       `根据以下已发生事件，改写成一段连贯的中文小说章节初稿，不改变任何事实与因果，文风：${opts.style ?? bundle.project.config.narrativeStyle}。\n\n${summary}`,
-      { maxTokens: 2400, temperature: gw.defaultTemperature, timeoutMs: 90_000 }
+      { maxTokens: 2400, temperature: gw.defaultTemperature, timeoutMs: 120_000, retryOnTimeout: true }
     )
     if (!out) return { text: summary, usedModel: false }
     return { text: out.text, usedModel: true }
@@ -994,20 +990,7 @@ export class SimulationOrchestrator {
     // 串行解析：本机模型网关对并发请求容易限流，逐个解析既稳定又保持输入顺序
     for (const raw of raws) {
       const { fields, usedModel } = await parseCharacterWithModel(raw, gw)
-      const draft = parseCharacterText(raw)
-      draft.name = fields.name || draft.name
-      draft.profile = {
-        ...draft.profile,
-        gender: fields.gender ?? draft.profile.gender,
-        age: fields.age ?? draft.profile.age,
-        appearance: fields.appearance ?? draft.profile.appearance,
-        identity: fields.identity ?? draft.profile.identity
-      }
-      if (fields.lifespanYears) draft.state = { ...draft.state, lifespanYears: fields.lifespanYears }
-      if (fields.personality.length) draft.personality = fields.personality
-      if (fields.goals.length) draft.goals = fields.goals.map((text) => ({ text, priority: 1 }))
-      draft.definitionRaw = raw.trim()
-      out.push({ fields: draft, usedModel })
+      out.push({ fields: mergeCharacterFields(raw, fields), usedModel })
     }
     return out
   }
@@ -1021,6 +1004,26 @@ export class SimulationOrchestrator {
     this.emit({ type: 'world:updated', worldId: id, reason: 'imported' })
     return id
   }
+}
+
+/** 将模型解析出的角色字段与离线规则解析结果合并，保留原文与确定性默认值。 */
+function mergeCharacterFields(raw: string, fields: Awaited<ReturnType<typeof parseCharacterWithModel>>['fields']): Character {
+  const draft = parseCharacterText(raw)
+  draft.name = fields.name || draft.name
+  draft.profile = {
+    ...draft.profile,
+    gender: fields.gender ?? draft.profile.gender,
+    age: fields.age ?? draft.profile.age,
+    appearance: fields.appearance ?? draft.profile.appearance,
+    identity: fields.identity ?? draft.profile.identity
+  }
+  if (fields.lifespanYears) draft.state = { ...draft.state, lifespanYears: fields.lifespanYears }
+  if (fields.personality.length) draft.personality = fields.personality
+  if (fields.mindset) draft.mindset = fields.mindset
+  if (fields.moral) draft.moral = fields.moral
+  if (fields.goals.length) draft.goals = fields.goals.map((text) => ({ text, priority: 1 }))
+  draft.definitionRaw = raw.trim()
+  return draft
 }
 
 function clampLiveSpeed(speed: number): number {

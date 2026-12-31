@@ -136,6 +136,7 @@ export function applyOne(draft: WorldState, change: StateChange, authoritative =
   const path = (change.path ?? '').trim()
   if (!path) return '空路径'
   if (!['set', 'add', 'remove', 'inc'].includes(change.op)) return `非法操作: ${change.op}`
+  if (change.op === 'set' && change.value === undefined) return 'set 操作缺少 value'
 
   const segs = path.split('.').filter(Boolean)
   if (segs.some((s) => FORBIDDEN_KEYS.has(s))) return `非法路径（禁止原型键）: ${path}`
@@ -143,6 +144,22 @@ export function applyOne(draft: WorldState, change: StateChange, authoritative =
   const rootKey = segs[0]
   if (!(STATE_ROOTS as readonly string[]).includes(rootKey)) {
     return `未知状态根字段: ${rootKey}（合法：${STATE_ROOTS.join(', ')}）`
+  }
+
+  // rules 是 string[]，必须在此强制结构合法性，避免模型产出的非法对象污染存档导致后续读取失败
+  if (rootKey === 'rules') {
+    const v = change.value
+    if (segs.length === 1) {
+      if (change.op === 'set' && (!Array.isArray(v) || !v.every((x) => typeof x === 'string'))) {
+        return 'rules 必须是字符串数组'
+      }
+      if (change.op === 'add' && typeof v !== 'string' && !(Array.isArray(v) && v.every((x) => typeof x === 'string'))) {
+        return 'rules 仅接受字符串或字符串数组'
+      }
+      if (change.op === 'inc') return 'rules 不支持 inc 操作'
+    } else if ((change.op === 'set' || change.op === 'add') && typeof v !== 'string') {
+      return 'rules 条目必须是字符串'
+    }
   }
 
   const nav = navigateForWrite(draft, segs)

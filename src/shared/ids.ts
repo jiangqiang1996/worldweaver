@@ -24,11 +24,19 @@ export function maxNumericSuffix(items: Iterable<IdHolder>): number {
  */
 export function computeIdWatermark(
   collections: Array<Iterable<IdHolder>>,
-  events: Iterable<{ sequence?: number }> = []
+  events: Iterable<{ id?: string; sequence?: number }> = []
 ): number {
   let max = 0
   for (const col of collections) max = Math.max(max, maxNumericSuffix(col))
-  for (const ev of events) if (typeof ev.sequence === 'number') max = Math.max(max, ev.sequence)
+  for (const ev of events) {
+    // 事件 ID 与 sequence 可能不同步（旧事件被截断、神谕单独落盘等），
+    // 必须同时扫描已有 id 后缀，否则新事件会与已存在的 evt_N 撞号。
+    if (typeof ev.id === 'string') {
+      const m = SUFFIX_RE.exec(ev.id)
+      if (m) max = Math.max(max, parseInt(m[1], 10))
+    }
+    if (typeof ev.sequence === 'number') max = Math.max(max, ev.sequence)
+  }
   return max
 }
 

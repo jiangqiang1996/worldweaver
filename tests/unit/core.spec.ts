@@ -312,7 +312,7 @@ describe('神谕干预（AC-4 / FR-6）', () => {
     expect(res.event!.effects.length).toBeGreaterThan(0)
   })
 
-  it('规则类神谕写入世界公理；无法解析的指令失败且保留原文', () => {
+  it('规则类神谕写入世界公理；任意无结构指令也权威生效并保留原文', () => {
     const { project } = newProject()
     const ok = executeDivine(project.state!, '从此此界无人可飞升', 'cmd_2', {
       worldId: WORLD_ID, year: S, sequence: 2, eventId: 'evt_div2', idGen: createIdGenerator(2000)
@@ -320,12 +320,13 @@ describe('神谕干预（AC-4 / FR-6）', () => {
     expect(ok.ok).toBe(true)
     expect(ok.state.rules.some((r) => r.includes('无人可飞升'))).toBe(true)
 
-    const bad = executeDivine(project.state!, '嗯嗯啊啊也许大概可能', 'cmd_3', {
+    const free = executeDivine(project.state!, '嗯嗯啊啊也许大概可能', 'cmd_3', {
       worldId: WORLD_ID, year: S, sequence: 3, eventId: 'evt_div3', idGen: createIdGenerator(3000)
     })
-    expect(bad.ok).toBe(false)
-    expect(bad.error).toBeTruthy()
-    expect(bad.event).toBeUndefined()
+    expect(free.ok).toBe(true)
+    expect(free.event?.source).toBe('divine')
+    expect(free.event?.narrative).toContain('嗯嗯啊啊也许大概可能')
+    expect(free.intent?.interpretation).toContain('嗯嗯啊啊也许大概可能')
   })
 })
 

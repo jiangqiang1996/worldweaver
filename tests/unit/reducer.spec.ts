@@ -12,7 +12,7 @@ function fixture(): WorldState {
     characters: [
       {
         id: 'c_1', name: '张三',
-        definitionRaw: '张三，青云宗弟子', profile: { age: 30 }, personality: [], goals: [],
+        definitionRaw: '张三，青云宗弟子', profile: { age: 30 }, personality: [], mindset: '', goals: [],
         abilities: { powerSystemId: 'ps_1', realmIndex: 0, skills: [] },
         inventoryItemIds: [], relations: {},
         state: { alive: true, tags: [] },
@@ -83,6 +83,25 @@ describe('确定性状态归约器', () => {
     expect(applyOne(cloneState(state), { op: 'explode', path: 'rules', reason: '' } as never, true)).toContain('非法操作')
     expect(applyOne(cloneState(state), setChange('rules', undefined), true)).toContain('set 操作缺少 value')
     expect(applyOne(cloneState(state), incChange('characters.c_1.profile.age', Number.NaN), true)).toContain('必须是数字')
+  })
+
+  it('权威模式下也拒绝把对象写入 rules，保证状态 schema 不被模型输出污染', () => {
+    const state = fixture()
+    const bad = [
+      addChange('rules', { text: '禁止斗法' }),
+      setChange('rules.3', { text: '禁止斗法' }),
+      setChange('rules', ['合法', 42]),
+      incChange('rules', 1)
+    ]
+    for (const change of bad) expect(applyOne(cloneState(state), change, true)).toContain('rules')
+    const { state: next, rejected } = reduceChanges(state, [
+      ...bad,
+      addChange('rules', '【神谕】禁止在青云山斗法')
+    ], { authoritative: true })
+    expect(rejected).toHaveLength(4)
+    expect(next.rules.filter((r) => typeof r === 'string')).toEqual(next.rules)
+    expect(next.rules).toContain('【神谕】禁止在青云山斗法')
+    expect(() => WorldStateSchema.parse(next)).not.toThrow()
   })
 
   it('被拒变更不污染中间对象创建，且同一批次后续合法变更仍可执行', () => {

@@ -26,9 +26,9 @@ test.describe.serial('真实模型 E2E 验收：渲染层 ↔ IPC ↔ 模型网�
   test('设置页真实模型连接成功，env 覆盖生效且不污染磁盘配置', async () => {
     const { page, userDataDir } = session!
     await navigateTo(page, '/settings')
-    const modelSection = page.locator('.wizard-section').filter({ hasText: '模型接入' })
-    await expect(modelSection.getByPlaceholder('https://api.deepseek.com')).toHaveValue(REAL_MODEL_BASE_URL)
-    await expect(modelSection.getByPlaceholder('deepseek-chat')).toHaveValue(REAL_MODEL_ID)
+    await expect(page.getByRole('heading', { name: '供应商与模型' })).toBeVisible()
+    await expect(page.getByText(REAL_MODEL_BASE_URL).first()).toBeVisible()
+    await expect(page.getByText(REAL_MODEL_ID).first()).toBeVisible()
 
     // 点击连接前：env 覆盖仅在运行时生效，尚未写入磁盘基线
     const beforeStored = await readFile(join(userDataDir, 'model-settings.json'), 'utf-8').catch(() => '')
@@ -37,9 +37,10 @@ test.describe.serial('真实模型 E2E 验收：渲染层 ↔ IPC ↔ 模型网�
       expect(beforeStored).not.toContain('crux-alpha')
     }
 
-    await modelSection.getByRole('button', { name: '测试连接' }).click()
-    await expect(modelSection.getByText(`连接成功（${REAL_MODEL_ID} · 免密端点）`)).toBeVisible({ timeout: 90_000 })
-    await expect(modelSection.getByText(`可用模型：${REAL_MODEL_ID}`)).toBeVisible()
+    const defaultCard = page.getByTestId('provider-card-deepseek')
+    await defaultCard.getByRole('button', { name: '测试连接' }).click()
+    await expect(defaultCard.getByText(`连接成功（${REAL_MODEL_ID} · 免密端点）`)).toBeVisible({ timeout: 90_000 })
+    await expect(defaultCard.getByText(`可用模型：${REAL_MODEL_ID}`)).toBeVisible()
 
     const pub = await getPublicSettings(page)
     expect(pub.baseURL).toBe(REAL_MODEL_BASE_URL)
@@ -47,16 +48,17 @@ test.describe.serial('真实模型 E2E 验收：渲染层 ↔ IPC ↔ 模型网�
     expect(pub.hasApiKey).toBe(false)
     expect('apiKey' in pub).toBe(false)
 
-    // 测试连接会先保存当前表单：磁盘记录被测试的端点与模型，但绝不落盘明文密钥
-    const stored = await readFile(join(userDataDir, 'model-settings.json'), 'utf-8')
-    expect(stored).toContain(REAL_MODEL_BASE_URL)
-    expect(stored).toContain(REAL_MODEL_ID)
+    // 测试连接不写盘：env 覆盖既未污染磁盘供应商配置，也绝不落盘明文密钥
+    const stored = await readFile(join(userDataDir, 'model-settings.json'), 'utf-8').catch(() => '')
+    expect(stored).not.toContain('127.0.0.1:3425')
+    expect(stored).not.toContain('crux-alpha')
     expect(stored).not.toContain('sk-')
   })
 
   test('四步向导经真实模型解析角色并建世界，年度推演产生模型叙事与 token 账本', async () => {
     const { page } = session!
     await navigateTo(page, '/create')
+    await page.getByText('分步向导', { exact: true }).click()
     await page.getByPlaceholder('例如：玄黄纪·青云之劫').fill('真实模型 E2E 世界')
     await page.getByRole('button', { name: '下一步' }).click()
     await page.getByRole('button', { name: '下一步' }).click()
@@ -130,6 +132,12 @@ test.describe.serial('真实模型 E2E 验收：渲染层 ↔ IPC ↔ 模型网�
 
   test('模糊神谕经模型归一后权威生效，UI 状态与磁盘同步且回退可撤销', async () => {
     const { page, workspaceRoot } = session!
+    // 显式关闭自动暂停，确保「快进 5 年」一次走满 5 个完整年度事务（默认重大事件/陨落会暂停）
+    const noPause = { majorEvent: false, characterDeath: false, divine: false, budget: false, modelFailure: false }
+    const configured = unwrapIpc(await page.evaluate(async (args) =>
+      await window.worldweaver.worlds.config({ worldId: args.worldId, config: { autoPause: args.noPause } }),
+      { worldId, noPause }))
+    expect(configured.autoPause).toEqual(noPause)
     const before = await getWorldBundle(page, worldId)
     const targetYear = before.project.frontier + 5
     await page.getByRole('button', { name: '快进 5 年' }).click()
@@ -144,7 +152,7 @@ test.describe.serial('真实模型 E2E 验收：渲染层 ↔ IPC ↔ 模型网�
     await expect.poll(async () => {
       const b = await getWorldBundle(page, worldId)
       return b.commands.find((c: any) => c.rawText.includes('彻底抹掉'))?.status
-    }, { timeout: 120_000, intervals: [500, 1000, 2000] }).toBe('applied')
+    }, { timeout: 300_000, intervals: [500, 1000, 2000] }).toBe('applied')
 
     const after = await getWorldBundle(page, worldId)
     expect(after.state.factions.find((f: any) => f.id === 'f_1')?.status).toBe('destroyed')

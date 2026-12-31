@@ -2,10 +2,15 @@ import type { IpcResult } from '../shared/schema'
 import type { DivineCommand, ProjectMeta, SimulationConfig, WorldEvent, WorldSetting, WorldState } from '../shared/schema'
 import type { WorldBundle, WorldSummary, WorkspaceMeta } from '../main/storage/workspace'
 import type { PushEvent, RunStatus } from '../main/simulation/orchestrator'
-import type { PublicModelSettings, ModelSettings } from '../main/agent/model-gateway'
+import type { PublicModelSettings } from '../main/agent/model-gateway'
+import type { PublicProviderState, ProviderTestResult } from '../main/agent/provider-store'
+import type { ProviderInput, ProviderModel } from '../shared/provider'
 import type { ParsedCharacterFields } from '../shared/engine/character-parse'
 import type { Character, CharacterPatch } from '../shared/schema'
 import type { LiveView } from '../shared/engine/live'
+import type { WorldDraft } from '../shared/engine/world-parse'
+import type { AssistantMessage, AssistantSendResult } from '../main/agent/assistant'
+import type { WebFetchResult, WebSearchResult } from '../main/agent/web-search'
 import type { McpUiSettings, McpStatusPush } from '../main/mcp/settings'
 
 export interface WorldWeaverApi {
@@ -15,8 +20,16 @@ export interface WorldWeaverApi {
   }
   settings: {
     get: () => Promise<IpcResult<PublicModelSettings>>
-    save: (payload: Partial<ModelSettings>) => Promise<IpcResult<PublicModelSettings>>
-    testModel: () => Promise<IpcResult<{ ok: boolean; message: string; models: string[] }>>
+    testModel: (payload?: { providerId?: string; modelId?: string }) => Promise<IpcResult<ProviderTestResult>>
+  }
+  providers: {
+    get: () => Promise<IpcResult<PublicProviderState>>
+    save: (payload: ProviderInput) => Promise<IpcResult<PublicProviderState>>
+    delete: (payload: { id: string }) => Promise<IpcResult<PublicProviderState>>
+    setEnabled: (payload: { id: string; enabled: boolean }) => Promise<IpcResult<PublicProviderState>>
+    discoverModels: (payload: { providerId: string }) => Promise<IpcResult<ProviderModel[]>>
+    setDefaultModel: (payload: { defaultModelId: string | null }) => Promise<IpcResult<PublicProviderState>>
+    setGenerationDefaults: (payload: { temperature?: number; maxTokens?: number }) => Promise<IpcResult<PublicProviderState>>
   }
   worlds: {
     list: () => Promise<IpcResult<WorldSummary[]>>
@@ -50,6 +63,16 @@ export interface WorldWeaverApi {
     chronicle: (payload: { worldId: string; options?: Record<string, unknown> }) => Promise<IpcResult<string>>
     chapter: (payload: { worldId: string; fromYear: number; toYear: number; style?: string }) => Promise<IpcResult<{ text: string; usedModel: boolean }>>
     parseCharacters: (payload: { texts: string[] }) => Promise<IpcResult<Array<{ fields: Character; usedModel: boolean }>>>
+    parseDraft: (payload: { text: string; currentDraft?: WorldDraft }) => Promise<IpcResult<{ draft: WorldDraft; usedModel: boolean }>>
+    createFromText: (payload: { text: string; draft?: WorldDraft }) => Promise<IpcResult<WorldBundle>>
+  }
+  assistant: {
+    send: (payload: { scope: 'global' | 'project'; worldId?: string; sessionId?: string; text: string; webSearch?: boolean }) =>
+      Promise<IpcResult<AssistantSendResult>>
+    abort: (payload: { scope: 'global' | 'project'; worldId?: string; sessionId?: string }) => Promise<IpcResult<boolean>>
+    history: (payload: { scope: 'global' | 'project'; worldId?: string; sessionId?: string }) => Promise<IpcResult<AssistantMessage[]>>
+    newSession: (payload: { scope: 'global' | 'project'; worldId?: string }) => Promise<IpcResult<{ sessionId: string; messages: AssistantMessage[] }>>
+    webSearch: (payload: { query: string; fetchUrl?: string }) => Promise<IpcResult<{ search: WebSearchResult; page?: WebFetchResult }>>
   }
   live: {
     start: (payload: { worldId: string; speed?: number }) => Promise<IpcResult<LiveView>>
@@ -74,4 +97,4 @@ declare global {
   }
 }
 
-export type { WorldBundle, WorldSummary, WorkspaceMeta, PushEvent, RunStatus, PublicModelSettings, ProjectMeta, WorldEvent, WorldState, DivineCommand, ParsedCharacterFields, LiveView, McpUiSettings, McpStatusPush }
+export type { WorldBundle, WorldSummary, WorkspaceMeta, PushEvent, RunStatus, PublicModelSettings, ProjectMeta, WorldEvent, WorldState, DivineCommand, ParsedCharacterFields, LiveView, McpUiSettings, McpStatusPush, PublicProviderState, ProviderTestResult, ProviderInput, ProviderModel, WorldDraft, AssistantMessage, AssistantSendResult, WebSearchResult, WebFetchResult }

@@ -43,11 +43,16 @@ test('明暗主题切换持久化，设置页与创建向导可正常路由', as
   await expect(page.locator('html')).not.toHaveClass(/dark/)
 
   await navigateTo(page, '/settings')
-  await expect(page.getByRole('heading', { name: '模型接入' })).toBeVisible()
+  await expect(page.getByTestId('settings-nav-providers')).toBeVisible()
+  await expect(page.getByRole('heading', { name: '供应商与模型' })).toBeVisible()
+  await page.getByTestId('settings-nav-mcp').click()
   await expect(page.getByRole('heading', { name: '开放 HTTP MCP 服务' })).toBeVisible()
+  await page.getByTestId('settings-nav-workspace').click()
   await expect(page.getByRole('heading', { name: '本地工作空间' })).toBeVisible()
 
   await navigateTo(page, '/create')
   await expect(page.getByText('创建世界')).toBeVisible()
+  await expect(page.getByTestId('natural-world-input')).toBeVisible()
+  await page.getByText('分步向导', { exact: true }).click()
   await expect(page.locator('.n-card-header__main', { hasText: '基本信息' })).toBeVisible()
 })

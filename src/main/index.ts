@@ -1,5 +1,6 @@
 // Electron 主进程入口：单实例锁、窗口、安全策略与 IPC 生命周期。
 import { app, BrowserWindow, shell } from 'electron'
+import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { refreshGateway } from './agent/model-gateway'
 import { IpcController } from './ipc/handlers'
@@ -38,7 +39,13 @@ if (!app.requestSingleInstanceLock()) {
 async function createWindow(): Promise<void> {
   const preload = join(__dirname, '../preload/index.cjs')
   const isWindows = process.platform === 'win32'
+  // 打包后取 out/renderer/icon.png；开发与 E2E 直接加载 out/main/index.js 时回退到 build/icon.png
+  const icon = [
+    join(__dirname, '../renderer/icon.png'),
+    join(__dirname, '../../build/icon.png')
+  ].find(existsSync)
   mainWindow = new BrowserWindow({
+    ...(icon ? { icon } : {}),
     width: 1440,
     height: 900,
     minWidth: 1080,

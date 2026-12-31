@@ -244,20 +244,28 @@ describe('MCP 设置链路：监听地址 × 鉴权 × 令牌 × 端口 × 运�
   })
 })
 
-describe('模型设置 → IPC → 网关热重载的数据流', () => {
-  it('保存端点后角色解析立即走新模型，密钥仅加密落盘且公开设置不泄露明文', async () => {
+describe('供应商配置 → IPC → 网关热重载的数据流', () => {
+  it('保存供应商并绑定默认模型后角色解析立即走新模型，密钥仅加密落盘且公开设置不泄露明文', async () => {
     const stub = await startStubServer()
     try {
-      const saved = await call(IPC.SETTINGS_SAVE, {
-        provider: 'deepseek', baseURL: `http://127.0.0.1:${stub.port}/v1`,
-        model: 'stub-model', apiKey: '  sk-chain-secret  ', temperature: 0.2, maxTokens: 700
+      const saved = await call(IPC.PROVIDER_SAVE, {
+        id: 'chain', name: 'Chain Stub', api: 'openai-completions',
+        baseURL: `http://127.0.0.1:${stub.port}/v1`,
+        models: [{ id: 'stub-model' }], apiKey: '  sk-chain-secret  '
       })
       expect(saved.ok).toBe(true)
-      expect(saved.data.hasApiKey).toBe(true)
+      const cfg = saved.data.providers.find((p: any) => p.id === 'chain')
+      expect(cfg.hasApiKey).toBe(true)
       expect(JSON.stringify(saved.data)).not.toContain('sk-chain-secret')
       const raw = await readFile(join(root, 'model-settings.json'), 'utf8')
       expect(raw).not.toContain('sk-chain-secret')
-      expect(Buffer.from(JSON.parse(raw).apiKeyCipher, 'base64').toString('utf8')).toBe('cipher:sk-chain-secret')
+      expect(Buffer.from(JSON.parse(raw).providers.find((p: any) => p.id === 'chain').apiKeyCipher, 'base64')
+        .toString('utf8')).toBe('cipher:sk-chain-secret')
+
+      const bound = await call(IPC.DEFAULT_MODEL_SET, { defaultModelId: 'chain:stub-model' })
+      expect(bound.ok).toBe(true)
+      const gen = await call(IPC.GENERATION_DEFAULTS_SET, { temperature: 0.2, maxTokens: 700 })
+      expect(gen.ok).toBe(true)
       expect((await call(IPC.SETTINGS_GET)).data.hasApiKey).toBe(true)
 
       // 热重载后无需重启即可经新端点调用模型解析角色
@@ -272,7 +280,10 @@ describe('模型设置 → IPC → 网关热重载的数据流', () => {
 
       // 清空密钥后回落到匿名直连，不再向远端携带 apiKey
       const beforeClear = stub.requests.length
-      await call(IPC.SETTINGS_SAVE, { apiKey: '' })
+      await call(IPC.PROVIDER_SAVE, {
+        id: 'chain', name: 'Chain Stub', api: 'openai-completions',
+        baseURL: `http://127.0.0.1:${stub.port}/v1`, models: [{ id: 'stub-model' }], apiKey: ''
+      })
       expect((await call(IPC.SETTINGS_GET)).data.hasApiKey).toBe(false)
       expect((await call(IPC.WORLDS_PARSE_CHARACTERS, { texts: ['沈清，性情沉静'] })).data[0].usedModel).toBe(true)
       const afterClear = stub.requests.slice(beforeClear)
@@ -285,11 +296,12 @@ describe('模型设置 → IPC → 网关热重载的数据流', () => {
     }
   })
 
-  it('远端端点未配置密钥时模型测试 fail-closed，并给出明确原因', async () => {
-    const saved = await call(IPC.SETTINGS_SAVE, {
-      baseURL: 'https://api.example.com/v1', model: 'example-model', apiKey: ''
+  it('远端供应商未配置密钥时模型测试 fail-closed，并给出明确原因', async () => {
+    await call(IPC.PROVIDER_SAVE, {
+      id: 'remote', name: 'Remote', api: 'openai-completions',
+      baseURL: 'https://api.example.com/v1', models: [{ id: 'example-model' }], apiKey: ''
     })
-    expect(saved.ok).toBe(true)
+    await call(IPC.DEFAULT_MODEL_SET, { defaultModelId: 'remote:example-model' })
     const tested = await call(IPC.MODEL_TEST)
     expect(tested.ok).toBe(true)
     expect(tested.data.ok).toBe(false)

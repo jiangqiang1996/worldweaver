@@ -83,6 +83,17 @@ describe('WorldWeaver 主进程集成（离线规则引擎）', () => {
     expect(after.state.characters[0].profile.age).toBe(39)
   })
 
+  it('快进超过 500 年时不静默截断，完整推进至目标年份', { timeout: 120_000 }, async () => {
+    const b = await createSample()
+    const target = b.project.frontier + 505
+    const reached = await orch.fastForward(b.project.id, target)
+    expect(reached).toBe(target)
+    const after = await orch.loadWorld(b.project.id)
+    expect(after.project.frontier).toBe(target)
+    expect(after.snapshotYears.at(-1)).toBe(target)
+    expect(after.snapshotYears.length).toBe(506)
+  })
+
   it('AC-3 回退重演不变式：历史哈希不变、未来清除、重新采样无空洞', async () => {
     const b = await createSample()
     const id = b.project.id
@@ -120,6 +131,83 @@ describe('WorldWeaver 主进程集成（离线规则引擎）', () => {
     const undone = await orch.loadWorld(id)
     expect(undone.state.factions.find(f => f.id === 'f_1')?.status).toBe('active')
     expect(undone.commands.every(c => c.year <= 101)).toBe(true)
+  })
+
+  it('私密神谕只向知情角色注入记忆与心性，落盘与回退保持一致', async () => {
+    const b = await orch.createWorld({
+      name: '认知边界世界', setting: defaultSetting(),
+      characters: [
+        {
+          raw: '张三，男，三十岁，青云宗大弟子，内心向善',
+          character: {
+            id: 'c_a', name: '张三', definitionRaw: '张三，男，三十岁，青云宗大弟子',
+            profile: { gender: '男', age: 30, identity: '青云宗大弟子' },
+            personality: ['沉稳'], mindset: '心存善念', goals: [],
+            abilities: { realmIndex: 0, skills: [] }, inventoryItemIds: [], relations: {},
+            state: { alive: true, tags: [] }, memory: { knownEventIds: [], privateNotes: [], summary: '' },
+            agent: { enabled: true, importance: 'major' },
+            lineage: { parentIds: ['c_father'], childIds: [], generation: 2 },
+            affiliationId: 'f_1', locationRegionId: 'r_1'
+          }
+        },
+        {
+          raw: '张老汉，男，六十岁，张三之父',
+          character: {
+            id: 'c_father', name: '张老汉', definitionRaw: '张老汉，张三之父',
+            profile: { gender: '男', age: 60, identity: '张三之父' },
+            personality: [], mindset: '', goals: [],
+            abilities: { realmIndex: 0, skills: [] }, inventoryItemIds: [], relations: {},
+            state: { alive: true, tags: [] }, memory: { knownEventIds: [], privateNotes: [], summary: '' },
+            agent: { enabled: false, importance: 'minor' },
+            lineage: { parentIds: [], childIds: ['c_a'], generation: 1 },
+            affiliationId: 'f_1', locationRegionId: 'r_1'
+          }
+        },
+        {
+          raw: '李四，女，二十五岁，青云宗弟子',
+          character: {
+            id: 'c_b', name: '李四', definitionRaw: '李四，青云宗弟子',
+            profile: { gender: '女', age: 25, identity: '青云宗弟子' },
+            personality: [], mindset: '', goals: [],
+            abilities: { realmIndex: 0, skills: [] }, inventoryItemIds: [], relations: {},
+            state: { alive: true, tags: [] }, memory: { knownEventIds: [], privateNotes: [], summary: '' },
+            agent: { enabled: true, importance: 'normal' },
+            lineage: { parentIds: [], childIds: [], generation: 2 },
+            affiliationId: 'f_1', locationRegionId: 'r_1'
+          }
+        }
+      ],
+      config: {
+        startYear: 100, seed: 'secret-seed',
+        autoPause: { majorEvent: false, characterDeath: false, divine: false, budget: false, modelFailure: false }
+      }
+    })
+    const id = b.project.id
+    await orch.fastForward(id, 101)
+    const res = await orch.enqueueDivine(id, '张三的父亲张老汉昨夜离世，此事仅张三一人知晓，张三内心变坏')
+    expect(res.applied, res.message).toBe(true)
+
+    const after = await orch.loadWorld(id)
+    const a = after.state.characters.find(c => c.id === 'c_a')!
+    const father = after.state.characters.find(c => c.id === 'c_father')!
+    const other = after.state.characters.find(c => c.id === 'c_b')!
+    expect(father.state.alive).toBe(false)
+    expect(a.memory.privateNotes.join(' ')).toContain('父亲')
+    expect(a.mindset).toContain('内心变坏')
+    expect(a.moral).toBe('evil')
+    expect(other.memory.privateNotes).toEqual([])
+    const divineEvent = after.events.find(e => e.source === 'divine')!
+    expect(divineEvent.visibility).toBe('private')
+    expect(divineEvent.participantIds).toEqual(['c_a'])
+    expect(other.memory.knownEventIds).not.toContain(divineEvent.id)
+    expect(a.memory.knownEventIds).toContain(divineEvent.id)
+    expect(hashState(after.state)).toBe((await orch.getSnapshot(id, after.project.frontier)).stateHash)
+
+    await orch.rewind(id, 100)
+    const undone = await orch.loadWorld(id)
+    expect(undone.state.characters.find(c => c.id === 'c_father')?.state.alive).toBe(true)
+    expect(undone.state.characters.find(c => c.id === 'c_a')?.memory.privateNotes).toEqual([])
+    expect(undone.commands.some(c => c.rawText.includes('仅张三一人知晓'))).toBe(false)
   })
 
   it('FR-5.3 回退边界保护', async () => {

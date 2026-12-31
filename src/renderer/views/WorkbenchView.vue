@@ -225,7 +225,7 @@
                     状态变更 {{ c.intent.changes.length }} 条 · 事件 {{ c.eventIds.join('、') }}
                   </div>
                 </div>
-                <div v-if="!bundle.commands.length" class="ww-muted" style="padding: 40px 0; text-align: center">尚无神谕，可在底部朱笔栏下达第一条。</div>
+                <div v-if="!bundle.commands.length" class="ww-muted" style="padding: 40px 0; text-align: center">尚无神谕，可在底部项目助手（神谕）下达第一条。</div>
               </div>
 
               <template v-else>
@@ -316,25 +316,29 @@
         @view="setViewYear($event)"
         @rewind="onTimelineRewind"
       />
-      <div class="divine-wrap">
-        <div class="divine-label">
-          <span class="ww-seal">谕</span>
-          <span class="ww-serif" style="font-size: 13px; font-weight: 600">上帝指令</span>
-          <span class="ww-muted" style="font-size: 11px">优先级最高，原文与解释均留痕；运行中排队至年份边界。Ctrl+Enter 发送</span>
+      <div class="divine-wrap" data-testid="project-assistant">
+        <div class="ww-between" style="margin-bottom: 6px">
+          <span class="ww-muted" style="font-size: 11px">项目级助手即神谕：任意自然语言均由独立代理逐角色分析影响与认知边界；问答不会改动世界状态；可开启联网检索</span>
+          <n-button size="tiny" quaternary :disabled="!canReroll" @click="confirmReroll">回退并重演到原前沿（新随机源）</n-button>
         </div>
-        <div class="ww-row" style="align-items: flex-end; gap: 10px">
-          <textarea
-            v-model="divineText"
-            class="divine-input"
-            rows="2"
-            placeholder="例如：天降陨石毁灭青云宗和后山禁地；从此此界无人可飞升；东海之滨出现一座神秘古城……"
-            @keydown.ctrl.enter="sendDivine"
+        <div style="height: 236px; border: 1px solid var(--ww-border); border-radius: 3px; overflow: hidden">
+          <ChatPanel
+            scope="project"
+            :world-id="bundle.project.id"
+            title="项目助手 · 神谕"
+            subtitle="任意自然语言权威生效 · 逐角色隔离认知与内心 · 支持联网搜索"
+            assistant-name="神谕代理"
+            empty-title="向此世界降下神谕，或询问世界近况"
+            empty-hint="例如「A 的父亲骤然离世，此事仅 A 一人知晓」「让李四内心变坏」；开启联网搜索可让神谕参考真实资料。"
+            :suggestions="divineSuggestions"
+            draft-key="project-assistant"
+            input-class="divine-input"
+            placeholder="可书写任何神谕，例如：A 的父亲骤然离世，此事仅 A 一人知晓；让李四内心变坏，暗中算计同门；天降陨石毁灭青云宗……"
+            compact
           />
-          <n-button type="primary" :loading="sendingDivine" @click="sendDivine" style="flex-shrink: 0">降下神谕</n-button>
         </div>
         <div class="divine-foot">
-          <span class="ww-muted" style="font-size: 11px">回退至神谕生效之前可完整撤销其影响</span>
-          <n-button size="tiny" quaternary :disabled="!canReroll" @click="confirmReroll">回退并重演到原前沿（新随机源）</n-button>
+          <span class="ww-muted" style="font-size: 11px">回退至神谕生效之前可完整撤销其影响 · Enter / Ctrl+Enter 发送，Shift+Enter 换行</span>
         </div>
       </div>
     </div>
@@ -383,6 +387,13 @@
           <n-input :value="characterEdit.personality" size="small"
             @update:value="(v: string) => characterEdit && (characterEdit.personality = v)" placeholder="顿号分隔" />
         </n-form-item>
+        <n-form-item label="心性倾向">
+          <n-select v-model:value="characterEdit.moral" size="small" clearable :options="moralOptions" />
+        </n-form-item>
+        <n-form-item label="内心想法 / 心性" style="grid-column: 1 / -1" description="可直接改写角色内心念头，如「内心变坏，暗中算计同门」或「幡然悔悟，决意护世」">
+          <n-input v-model:value="characterEdit.mindset" type="textarea" size="small" :autosize="{ minRows: 2, maxRows: 5 }"
+            placeholder="描述角色此刻的内心想法与善恶倾向" />
+        </n-form-item>
         <n-form-item label="目标" style="grid-column: 1 / -1">
           <n-input :value="characterEdit.goals" size="small"
             @update:value="(v: string) => characterEdit && (characterEdit.goals = v)" placeholder="顿号分隔" />
@@ -413,6 +424,7 @@ import { useMessage } from 'naive-ui'
 import TimelineBar from '../components/TimelineBar.vue'
 import CodeMirrorEditor from '../components/CodeMirrorEditor.vue'
 import LiveWorldView from '../components/LiveWorldView.vue'
+import ChatPanel from '../components/chat/ChatPanel.vue'
 import { api } from '../api'
 import { useWorldStore } from '../stores/world'
 import type { WorldEvent, WorldState } from '../../shared/schema'
@@ -440,8 +452,12 @@ const historyState = ref<WorldState | null>(null)
 const selectedEvent = ref<WorldEvent | null>(null)
 const selectedEventId = ref<string | null>(null)
 const selectedEntity = ref<ArchiveEntry | null>(null)
-const divineText = ref('')
-const sendingDivine = ref(false)
+const divineSuggestions = [
+  '从此此界禁止在青云山斗法',
+  '张三的父亲昨夜离世，此事仅张三一人知晓，张三内心变坏',
+  '天降陨石毁灭后山禁地，并赐下一件神器',
+  '联网搜索古代宗门制度，为本世界补全新规'
+]
 const showRewindConfirm = ref(false)
 const pendingRewindYear = ref(0)
 const rerollAfterRewind = ref(false)
@@ -452,6 +468,8 @@ const characterEdit = ref<{
   name: string
   identity: string
   personality: string
+  mindset: string
+  moral: 'good' | 'neutral' | 'evil' | null
   goals: string
   temperature: number | null
   importance: 'major' | 'normal' | 'minor'
@@ -462,6 +480,11 @@ const importanceOptions = [
   { label: '核心 major', value: 'major' },
   { label: '重要 normal', value: 'normal' },
   { label: '背景 minor', value: 'minor' }
+]
+const moralOptions = [
+  { label: '向善', value: 'good' },
+  { label: '中立', value: 'neutral' },
+  { label: '向恶', value: 'evil' }
 ]
 const exportLoading = ref(false)
 const exportText = ref('')
@@ -528,7 +551,6 @@ function resetView() {
   minImportance.value = 1
   onlyDivine.value = false
   visibleLimit.value = 200
-  divineText.value = ''
   showRewindConfirm.value = false
   showExportModal.value = false
   loadError.value = ''
@@ -620,6 +642,7 @@ const archiveList = computed<ArchiveEntry[]>(() => {
           `Agent 温度：${c.agent.temperature ?? '继承全局'}`,
           `血脉：上代 ${c.lineage.parentIds.map(charName).join('、') || '—'} / 后代 ${c.lineage.childIds.map(charName).join('、') || '—'}`,
           `性格：${c.personality.join('、') || '—'}`,
+          `内心：${c.mindset || '—'}${c.moral ? `（${moralLabel(c.moral)}）` : ''}`,
           `目标：${c.goals.map(g => g.text).join('、') || '—'}`,
           `物品：${c.inventoryItemIds.map(id => s.items.find(i => i.id === id)?.name ?? id).join('、') || '—'}`,
           `相识：${relationsList(c).filter(r => r.met !== false).map(r => `${charName(r.targetId)}(${r.affinity})`).join('、') || '素昧平生'}`
@@ -678,6 +701,8 @@ function openCharacterEdit() {
     name: ch.name,
     identity: ch.profile.identity ?? '',
     personality: ch.personality.join('、'),
+    mindset: ch.mindset ?? '',
+    moral: ch.moral ?? null,
     goals: ch.goals.map((g) => g.text).join('、'),
     temperature: ch.agent.temperature ?? null,
     importance: ch.agent.importance,
@@ -697,6 +722,8 @@ async function saveCharacterEdit() {
       name: form.name.trim(),
       profile: { identity: form.identity.trim() },
       personality: form.personality.split(/[、,，]+/).map(s => s.trim()).filter(Boolean),
+      mindset: form.mindset.trim(),
+      ...(form.moral ? { moral: form.moral } : {}),
       goals: form.goals.split(/[、,，]+/).map(s => s.trim()).filter(Boolean).map(text => ({ text, priority: 1 })),
       agent: {
         enabled: form.enabled,
@@ -741,6 +768,9 @@ function eventTypeLabel(t: string) {
 }
 function categoryLabel(c: string) {
   return ({ artifact: '法器', pill: '丹药', manual: '功法', material: '材料', other: '其他' } as Record<string, string>)[c] ?? c
+}
+function moralLabel(m: 'good' | 'neutral' | 'evil') {
+  return ({ good: '向善', neutral: '中立', evil: '向恶' } as const)[m]
 }
 function shortValue(v: unknown) {
   const s = typeof v === 'string' ? v : JSON.stringify(v)
@@ -791,16 +821,6 @@ function confirmReroll() {
   pendingRewindYear.value = bundle.value.project.frontier - 1
   rerollAfterRewind.value = true
   showRewindConfirm.value = true
-}
-async function sendDivine() {
-  if (!divineText.value.trim()) return
-  sendingDivine.value = true
-  try {
-    const res = await store.divine(divineText.value.trim())
-    if (!res) return
-    if (res.applied || res.queued) { divineText.value = ''; message.success(res.message) }
-    else message.warning(res.message)
-  } catch (e) { message.error(String(e)) } finally { sendingDivine.value = false }
 }
 async function exportChronicle() {
   if (!bundle.value) return

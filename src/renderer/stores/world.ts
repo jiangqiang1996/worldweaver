@@ -1,12 +1,14 @@
 import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
 import { api } from '../api'
-import type { WorldBundle, WorldSummary, WorkspaceMeta, PushEvent, RunStatus, PublicModelSettings, LiveView, McpUiSettings } from '../../preload/api'
+import type { WorldBundle, WorldSummary, WorkspaceMeta, PushEvent, RunStatus, PublicModelSettings, LiveView, McpUiSettings, PublicProviderState, ProviderTestResult } from '../../preload/api'
+import type { ProviderInput, ProviderModel } from '../../shared/provider'
 import type { SimulationConfig } from '../../shared/schema'
 
 export const useWorldStore = defineStore('world', () => {
   const workspace = ref<{ root: string; meta: WorkspaceMeta } | null>(null)
   const settings = ref<PublicModelSettings | null>(null)
+  const providerState = ref<PublicProviderState | null>(null)
   const mcpSettings = ref<McpUiSettings | null>(null)
   const worlds = ref<WorldSummary[]>([])
   const bundle = ref<WorldBundle | null>(null)
@@ -57,13 +59,15 @@ export const useWorldStore = defineStore('world', () => {
       })
     }
     try {
-      const [ws, st, list, mcp] = await Promise.all([
-        api.workspace.get(), api.settings.get(), api.worlds.list(), api.mcp.get()
+      const [ws, st, list, mcp, providers] = await Promise.all([
+        api.workspace.get(), api.settings.get(), api.worlds.list(), api.mcp.get(),
+        api.providers.get()
       ])
       workspace.value = ws
       settings.value = st
       worlds.value = list
       mcpSettings.value = mcp
+      providerState.value = providers
     } catch (err) {
       fail(err)
     }
@@ -86,7 +90,8 @@ export const useWorldStore = defineStore('world', () => {
       if (event.worldId === currentWorldId.value) await refreshBundle(event.worldId)
       return
     }
-    if (event.worldId !== currentWorldId.value) return
+    if (event.type === 'assistant:chunk' || event.type === 'assistant:done') return
+    if ('worldId' in event && event.worldId !== currentWorldId.value) return
     if (event.type === 'sim:progress') {
       runStatus.value = {
         runState: event.runState,
@@ -258,11 +263,41 @@ export const useWorldStore = defineStore('world', () => {
       say(`工作空间已切换至 ${info.root}`)
     }
   }
-  async function saveSettings(patch: Record<string, unknown>) {
-    settings.value = await api.settings.save(patch)
-    say('模型设置已安全保存（密钥经系统加密存储）。')
+  async function testModel(payload?: { providerId?: string; modelId?: string }): Promise<ProviderTestResult> {
+    return api.settings.testModel(payload)
   }
-  async function testModel() { return api.settings.testModel() }
+  async function loadProviders() {
+    providerState.value = await api.providers.get()
+    return providerState.value
+  }
+  async function saveProvider(payload: ProviderInput) {
+    providerState.value = await api.providers.save(payload)
+    settings.value = await api.settings.get()
+    return providerState.value
+  }
+  async function deleteProvider(id: string) {
+    providerState.value = await api.providers.delete(id)
+    settings.value = await api.settings.get()
+    return providerState.value
+  }
+  async function setProviderEnabled(id: string, enabled: boolean) {
+    providerState.value = await api.providers.setEnabled(id, enabled)
+    settings.value = await api.settings.get()
+    return providerState.value
+  }
+  async function discoverModels(providerId: string): Promise<ProviderModel[]> {
+    return api.providers.discoverModels(providerId)
+  }
+  async function setDefaultModel(defaultModelId: string | null) {
+    providerState.value = await api.providers.setDefaultModel(defaultModelId)
+    settings.value = await api.settings.get()
+    return providerState.value
+  }
+  async function setGenerationDefaults(patch: { temperature?: number; maxTokens?: number }) {
+    providerState.value = await api.providers.setGenerationDefaults(patch)
+    settings.value = await api.settings.get()
+    return providerState.value
+  }
 
   async function saveMcpSettings(patch: Record<string, unknown>) {
     const res = await api.mcp.save(patch)
@@ -297,10 +332,11 @@ export const useWorldStore = defineStore('world', () => {
   }
 
   return {
-    workspace, settings, mcpSettings, worlds, bundle, runStatus, busy, notice, lastError, recentPush, theme, liveFrame,
+    workspace, settings, providerState, mcpSettings, worlds, bundle, runStatus, busy, notice, lastError, recentPush, theme, liveFrame,
     currentWorldId, frontier, isRunning,
     setTheme, say, fail, init, applyPush, loadWorlds, openWorld, createWorld, advance, fastForward,
     rewind, divine, pause, cancel, deleteWorld, renameWorld, updateConfig, updateCharacter, pickWorkspace,
-    saveSettings, testModel, saveMcpSettings, regenerateMcpToken, startLive, pauseLive, setLiveSpeed, loadLiveView
+    testModel, loadProviders, saveProvider, deleteProvider, setProviderEnabled, discoverModels,
+    setDefaultModel, setGenerationDefaults, saveMcpSettings, regenerateMcpToken, startLive, pauseLive, setLiveSpeed, loadLiveView
   }
 })

@@ -224,6 +224,10 @@ export const MemorySchema = z.object({
   privateNotes: z.array(z.string()).default([]),
   summary: z.string().default('')
 })
+/** 角色内在倾向：善/中立/恶，由角色设定或神谕权威改写，影响后续决策与对白。 */
+export const MoralAlignment = z.enum(['good', 'neutral', 'evil'])
+export type MoralAlignment = z.infer<typeof MoralAlignment>
+
 export const AgentMetaSchema = z.object({
   enabled: z.boolean().default(true),
   importance: AgentImportance.default('normal'),
@@ -244,6 +248,9 @@ export const CharacterSchema = z.object({
   definitionRaw: z.string().default(''),
   profile: CharacterProfileSchema.default(() => CharacterProfileSchema.parse({})),
   personality: z.array(z.string()).default([]),
+  /** 当前内心想法与心性倾向；设定与神谕均可改写（如「内心变坏」「幡然向善」）。 */
+  mindset: z.string().default(''),
+  moral: MoralAlignment.optional(),
   goals: z.array(GoalSchema).default([]),
   abilities: AbilitySchema.default(() => AbilitySchema.parse({})),
   affiliationId: ID.optional(),
@@ -277,6 +284,8 @@ export const CharacterPatchSchema = z.object({
     background: z.string().optional()
   }).strict().optional(),
   personality: z.array(z.string()).optional(),
+  mindset: z.string().optional(),
+  moral: MoralAlignment.optional(),
   goals: z.array(GoalSchema).optional(),
   agent: z.object({
     enabled: z.boolean().optional(),
@@ -347,6 +356,38 @@ export const DivineIntentSchema = z.object({
   eventNarrative: z.string().optional()
 })
 export type DivineIntent = z.infer<typeof DivineIntentSchema>
+
+/** 独立神谕代理对单个角色的认知与影响分析（认知边界的核心载体）。 */
+export const DivineCharacterImpactSchema = z.object({
+  /** 角色 ID 或角色名（执行时归一化为 ID）。 */
+  characterId: ID,
+  /** 该角色是否知晓本条神谕及其事实；false 表示绝不写入其记忆与 knownEventIds。 */
+  knows: z.boolean().default(true),
+  /** 仅注入该角色自身的私有记忆（其他角色不可见）。 */
+  memory: z.string().optional(),
+  /** 改写该角色当前的内心想法/心性。 */
+  mindset: z.string().optional(),
+  moral: MoralAlignment.optional(),
+  /** 为该角色追加的状态标签。 */
+  tags: z.array(z.string()).default([]),
+  /** 针对该角色的其他合法权威状态变更。 */
+  changes: z.array(StateChangeSchema).default([])
+})
+export type DivineCharacterImpact = z.infer<typeof DivineCharacterImpactSchema>
+
+/** 独立神谕代理的完整分析结果；所有 StateChange 仍须由 shared 引擎权威归约。 */
+export const DivineAnalysisSchema = z.object({
+  interpretation: z.string().default(''),
+  eventTitle: z.string().default(''),
+  eventNarrative: z.string().default(''),
+  /** 是否所有在世角色都知晓此事件；false 时严格按 characters[].knows 分配认知。 */
+  publicKnowledge: z.boolean().default(true),
+  action: z.string().optional(),
+  kind: DivineKind.optional(),
+  changes: z.array(StateChangeSchema).default([]),
+  characters: z.array(DivineCharacterImpactSchema).default([])
+})
+export type DivineAnalysis = z.infer<typeof DivineAnalysisSchema>
 
 export const DivineCommandSchema = z.object({
   id: ID,

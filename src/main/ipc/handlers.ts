@@ -3,16 +3,27 @@ import { ipcMain, dialog, BrowserWindow } from 'electron'
 import { join } from 'node:path'
 import {
   IPC,
-  type AdvancePayload, type ChapterPayload, type CharacterUpdatePayload, type ConfigPayload, type DivinePayload,
+  type AdvancePayload, type AssistantAbortPayload, type AssistantSendPayload, type AssistantSessionPayload,
+  type AssistantWebSearchPayload, type ChapterPayload, type CharacterUpdatePayload,
+  type ConfigPayload, type CreateFromTextPayload, type DivinePayload,
   type FastForwardPayload, type LiveSpeedPayload, type LiveStartPayload,
-  type ParseCharactersPayload, type RenamePayload, type RewindPayload,
-  type SnapshotPayload, type TitlebarOverlayPayload, type WorldIdPayload
+  type ParseCharactersPayload, type ParseDraftPayload, type RenamePayload,
+  type RewindPayload, type SnapshotPayload, type TitlebarOverlayPayload, type WorldIdPayload
 } from '../../shared/ipc-channels'
 import type { IpcResult } from '../../shared/schema'
 import { SimulationOrchestrator, type PushEvent } from '../simulation/orchestrator'
 import { getWorkspaceRoot, setWorkspaceRoot } from '../storage/locations'
 import { writeTextFileAtomic, readJsonFile } from '../storage/atomic'
-import { getPublicModelSettings, saveModelSettings, getGateway, refreshGateway } from '../agent/model-gateway'
+import { getPublicModelSettings, getGateway, refreshGateway, testModelConnection } from '../agent/model-gateway'
+import {
+  readStoredSettings, writeStoredSettings, applyProviderUpsert, applyProviderDelete,
+  applyProviderEnable, applyDefaultModel, applyGenerationDefaults, toProviderState,
+  toModelSettings, toProvider, discoverModelsForProvider
+} from '../agent/provider-store'
+import { modelRef } from '../../shared/provider'
+import type { ProviderInput } from '../../shared/provider'
+import { AssistantService } from '../agent/assistant'
+import { webFetch, webSearch } from '../agent/web-search'
 import { McpHttpServer } from '../mcp/server'
 import { createMcpBackend } from '../mcp/adapter'
 import { loadMcpSettings, saveMcpSettings, toMcpUiSettings, type McpSettings, type McpUiSettings, type McpStatusPush } from '../mcp/settings'
@@ -38,10 +49,16 @@ export class IpcController {
   private mcpSettings: McpSettings = { enabled: false, host: '127.0.0.1', port: 3939, requireAuth: true, token: '' }
   private mcpServer: McpHttpServer | null = null
   private mcpStatusError?: string
+  private assistant: AssistantService | null = null
 
   async start(): Promise<void> {
     const root = await getWorkspaceRoot()
     await this.bind(root)
+    this.assistant = new AssistantService({
+      orchestra: this.orchestra,
+      gateway: () => getGateway() ?? null,
+      emit: (event) => broadcastPush(event)
+    })
     this.register()
     const loaded = await loadMcpSettings()
     this.mcpSettings = loaded.settings
@@ -58,6 +75,11 @@ export class IpcController {
   private get orchestra(): SimulationOrchestrator {
     if (!this.orchestrator) throw new Error('工作空间尚未初始化')
     return this.orchestrator
+  }
+
+  private get ai(): AssistantService {
+    if (!this.assistant) throw new Error('助手服务尚未初始化')
+    return this.assistant
   }
 
   private register(): void {
@@ -83,10 +105,51 @@ export class IpcController {
     })
 
     handle(IPC.SETTINGS_GET, async () => getPublicModelSettings())
-    handle(IPC.SETTINGS_SAVE, async (payload: Record<string, unknown>) => saveModelSettings(payload as never))
-    handle(IPC.MODEL_TEST, async () => {
+    handle(IPC.MODEL_TEST, async (payload?: { providerId?: string; modelId?: string }) => {
+      if (!payload?.providerId && !payload?.modelId) {
+        await refreshGateway()
+        return getGateway().testConnection()
+      }
+      const stored = await readStoredSettings()
+      const provider = stored.providers.find(p => p.id === payload.providerId)
+      if (!provider) throw new Error('供应商不存在')
+      const modelId = payload.modelId || provider.models[0]?.id
+      if (!modelId || !provider.models.some(m => m.id === modelId)) throw new Error('模型不存在于该供应商')
+      return testModelConnection(toModelSettings({ ...stored, defaultModelId: modelRef(provider.id, modelId) }))
+    })
+
+    const providerState = async () => toProviderState(await readStoredSettings(), await getPublicModelSettings())
+    handle(IPC.PROVIDERS_GET, providerState)
+    handle(IPC.PROVIDER_SAVE, async (payload: ProviderInput) => {
+      const next = await writeStoredSettings(applyProviderUpsert(await readStoredSettings(), payload))
       await refreshGateway()
-      return getGateway().testConnection()
+      return toProviderState(next, await getPublicModelSettings())
+    })
+    handle(IPC.PROVIDER_DELETE, async (payload: { id: string }) => {
+      const next = await writeStoredSettings(applyProviderDelete(await readStoredSettings(), payload?.id))
+      await refreshGateway()
+      return toProviderState(next, await getPublicModelSettings())
+    })
+    handle(IPC.PROVIDER_ENABLE, async (payload: { id: string; enabled: boolean }) => {
+      const next = await writeStoredSettings(applyProviderEnable(await readStoredSettings(), payload?.id, payload?.enabled !== false))
+      await refreshGateway()
+      return toProviderState(next, await getPublicModelSettings())
+    })
+    handle(IPC.MODELS_DISCOVER, async (payload: { providerId: string }) => {
+      const stored = await readStoredSettings()
+      const provider = stored.providers.find(p => p.id === payload?.providerId)
+      if (!provider) throw new Error('供应商不存在')
+      return discoverModelsForProvider(toProvider(provider))
+    })
+    handle(IPC.DEFAULT_MODEL_SET, async (payload: { defaultModelId: string | null }) => {
+      const next = await writeStoredSettings(applyDefaultModel(await readStoredSettings(), payload?.defaultModelId ?? null))
+      await refreshGateway()
+      return toProviderState(next, await getPublicModelSettings())
+    })
+    handle(IPC.GENERATION_DEFAULTS_SET, async (payload: { temperature?: number; maxTokens?: number }) => {
+      const next = await writeStoredSettings(applyGenerationDefaults(await readStoredSettings(), payload ?? {}))
+      await refreshGateway()
+      return toProviderState(next, await getPublicModelSettings())
     })
 
     handle(IPC.WORLDS_LIST, () => this.orchestra.listWorlds())
@@ -109,6 +172,21 @@ export class IpcController {
       this.orchestra.exportChronicle(payload.worldId, payload.options ?? {}))
     handle(IPC.WORLDS_CHAPTER, (payload: ChapterPayload) => this.orchestra.generateChapter(payload.worldId, payload))
     handle(IPC.WORLDS_PARSE_CHARACTERS, (payload: ParseCharactersPayload) => this.orchestra.parseCharacterTexts(payload.texts ?? []))
+    handle(IPC.WORLDS_PARSE_DRAFT, (payload: ParseDraftPayload) =>
+      this.orchestra.parseWorldDraft(payload?.text ?? '', payload?.currentDraft as never))
+    handle(IPC.WORLDS_CREATE_FROM_TEXT, (payload: CreateFromTextPayload) =>
+      this.orchestra.createWorldFromText(payload?.text ?? '', payload?.draft as never))
+
+    handle(IPC.ASSISTANT_SEND, (payload: AssistantSendPayload) => this.ai.send(payload))
+    handle(IPC.ASSISTANT_ABORT, (payload: AssistantAbortPayload) => this.ai.abort(payload))
+    handle(IPC.ASSISTANT_HISTORY, (payload: AssistantSessionPayload) =>
+      this.ai.getHistory(payload.scope, payload.worldId, payload.sessionId))
+    handle(IPC.ASSISTANT_NEW_SESSION, (payload: AssistantSessionPayload) =>
+      this.ai.newSession(payload.scope, payload.worldId))
+    handle(IPC.ASSISTANT_WEB_SEARCH, async (payload: AssistantWebSearchPayload) => ({
+      search: await webSearch(payload?.query ?? ''),
+      ...(payload?.fetchUrl ? { page: await webFetch(payload.fetchUrl) } : {})
+    }))
     handle(IPC.LIVE_START, (payload: LiveStartPayload) => this.orchestra.startLive(payload.worldId, payload.speed))
     handle(IPC.LIVE_PAUSE, (payload: WorldIdPayload) => this.orchestra.pauseLive(payload.worldId))
     handle(IPC.LIVE_SPEED, (payload: LiveSpeedPayload) => this.orchestra.setLiveSpeed(payload.worldId, payload.speed))

@@ -4,8 +4,14 @@ export const IPC = {
   WORKSPACE_GET: 'ww:workspace:get',
   WORKSPACE_PICK: 'ww:workspace:pick',
   SETTINGS_GET: 'ww:settings:get',
-  SETTINGS_SAVE: 'ww:settings:save',
   MODEL_TEST: 'ww:model:test',
+  PROVIDERS_GET: 'ww:providers:get',
+  PROVIDER_SAVE: 'ww:providers:save',
+  PROVIDER_DELETE: 'ww:providers:delete',
+  PROVIDER_ENABLE: 'ww:providers:enable',
+  MODELS_DISCOVER: 'ww:models:discover',
+  DEFAULT_MODEL_SET: 'ww:models:default-set',
+  GENERATION_DEFAULTS_SET: 'ww:models:defaults-set',
   WORLDS_LIST: 'ww:worlds:list',
   WORLDS_CREATE: 'ww:worlds:create',
   WORLDS_GET: 'ww:worlds:get',
@@ -26,6 +32,13 @@ export const IPC = {
   WORLDS_CHRONICLE: 'ww:worlds:chronicle',
   WORLDS_CHAPTER: 'ww:worlds:chapter',
   WORLDS_PARSE_CHARACTERS: 'ww:worlds:parse-characters',
+  WORLDS_PARSE_DRAFT: 'ww:worlds:parse-draft',
+  WORLDS_CREATE_FROM_TEXT: 'ww:worlds:create-from-text',
+  ASSISTANT_SEND: 'ww:assistant:send',
+  ASSISTANT_ABORT: 'ww:assistant:abort',
+  ASSISTANT_HISTORY: 'ww:assistant:history',
+  ASSISTANT_NEW_SESSION: 'ww:assistant:new-session',
+  ASSISTANT_WEB_SEARCH: 'ww:assistant:web-search',
   LIVE_START: 'ww:live:start',
   LIVE_PAUSE: 'ww:live:pause',
   LIVE_SPEED: 'ww:live:speed',
@@ -75,6 +88,35 @@ export interface ChapterPayload extends WorldIdPayload {
 }
 export interface ParseCharactersPayload {
   texts: string[]
+}
+export interface ParseDraftPayload {
+  text: string
+  currentDraft?: unknown
+}
+export interface CreateFromTextPayload {
+  text: string
+  draft?: unknown
+}
+export interface AssistantSendPayload {
+  scope: 'global' | 'project'
+  worldId?: string
+  sessionId?: string
+  text: string
+  webSearch?: boolean
+}
+export interface AssistantSessionPayload {
+  scope: 'global' | 'project'
+  worldId?: string
+  sessionId?: string
+}
+export interface AssistantAbortPayload {
+  scope: 'global' | 'project'
+  worldId?: string
+  sessionId?: string
+}
+export interface AssistantWebSearchPayload {
+  query: string
+  fetchUrl?: string
 }
 export interface LiveStartPayload extends WorldIdPayload {
   speed?: number

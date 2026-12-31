@@ -89,7 +89,7 @@ test('神谕 Ctrl+Enter 生效与记录、编年史/章节弹窗及档案检查�
   await expect(divine).toHaveValue('')
   await page.locator('.nav-item', { hasText: '神谕' }).click()
   await expect(page.getByText('从此此界禁止斗法').last()).toBeVisible()
-  await expect(page.getByText('已生效')).toBeVisible()
+  await expect(page.getByText('已生效', { exact: true })).toBeVisible()
 
   await page.locator('.nav-item', { hasText: '角色' }).click()
   await expect(page.locator('.archive-row').first()).toBeVisible()

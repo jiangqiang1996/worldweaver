@@ -15,8 +15,11 @@ vi.mock('electron', () => ({
 }))
 
 const {
-  refreshGateway, getGateway, getPublicModelSettings, saveModelSettings
+  refreshGateway, getGateway, getPublicModelSettings
 } = await import('../../src/main/agent/model-gateway')
+const {
+  normalizeStoredSettings, applyProviderUpsert, writeStoredSettings, readStoredSettings, toPublicProvider
+} = await import('../../src/main/agent/provider-store')
 
 const ENV_KEYS = [
   'WORLDWEAVER_TEST_LLM_BASE_URL', 'WORLDWEAVER_TEST_LLM_MODEL_ID', 'WORLDWEAVER_TEST_LLM_API_KEY'
@@ -72,7 +75,7 @@ describe('模型网关：匿名直连、超时与结构化输出', () => {
     expect(JSON.parse(String(init.body)).model).toBe('crux-alpha:free')
   })
 
-  it('单次请求超时经 AbortSignal.timeout 生效，瞬时故障退避重试后降级返回 null', async () => {
+  it('单次请求超时不重复耗尽预算，429 限流退避重试后降级返回 null', async () => {
     process.env.WORLDWEAVER_TEST_LLM_BASE_URL = 'http://127.0.0.1:3425/v1'
     process.env.WORLDWEAVER_TEST_LLM_MODEL_ID = 'crux-alpha:free'
     const timeouts: number[] = []
@@ -81,8 +84,15 @@ describe('模型网关：匿名直连、超时与结构化输出', () => {
       return AbortSignal.abort(new DOMException('The operation was aborted', 'AbortError'))
     })
     const gw = await refreshGateway()
-    const out = await gw.complete('测试', { timeoutMs: 150 })
-    expect(out).toBeNull()
+    expect(await gw.complete('测试', { timeoutMs: 150 })).toBeNull()
+    expect(timeouts).toEqual([150])
+    timeouts.length = 0
+    expect(await gw.complete('测试', { timeoutMs: 150, retryOnTimeout: true })).toBeNull()
+    expect(timeouts).toEqual([150, 150])
+    timeouts.length = 0
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('rate limited', { status: 429 }))
+    expect(await gw.complete('测试', { timeoutMs: 150 })).toBeNull()
+    expect(fetchSpy).toHaveBeenCalledTimes(2)
     expect(timeouts).toEqual([150, 150])
   })
 
@@ -97,14 +107,19 @@ describe('模型网关：匿名直连、超时与结构化输出', () => {
   })
 
   it('API Key 仅以系统加密密文落盘，公开设置只暴露是否配置', async () => {
-    const saved = await saveModelSettings({ provider: 'deepseek', apiKey: 'sk-secret-123' })
-    expect(saved.hasApiKey).toBe(true)
-    expect(JSON.stringify(saved)).not.toContain('sk-secret-123')
+    const next = applyProviderUpsert(normalizeStoredSettings(undefined), {
+      id: 'deepseek', name: 'DeepSeek', api: 'openai-completions',
+      baseURL: 'https://api.deepseek.com/v1', apiKey: 'sk-secret-123',
+      enabled: true, models: [{ id: 'deepseek-chat' }]
+    })
+    const saved = await writeStoredSettings(next)
+    expect(toPublicProvider(saved.providers[0]).hasApiKey).toBe(true)
+    expect(JSON.stringify(toPublicProvider(saved.providers[0]))).not.toContain('sk-secret-123')
     const raw = await readFile(join(root, 'model-settings.json'), 'utf8')
     expect(raw).not.toContain('sk-secret-123')
-    const stored = JSON.parse(raw) as { apiKeyCipher: string }
-    expect(Buffer.from(stored.apiKeyCipher, 'base64').toString('utf8')).toBe('cipher:sk-secret-123')
-    const pub = await getPublicModelSettings()
-    expect(pub.hasApiKey).toBe(true)
+    const stored = JSON.parse(raw) as { providers: Array<{ apiKeyCipher: string }> }
+    expect(Buffer.from(stored.providers[0].apiKeyCipher, 'base64').toString('utf8')).toBe('cipher:sk-secret-123')
+    expect((await readStoredSettings()).providers[0].apiKeyCipher).toBe(stored.providers[0].apiKeyCipher)
+    expect((await getPublicModelSettings()).hasApiKey).toBe(true)
   })
 })
