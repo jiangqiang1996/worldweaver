@@ -116,4 +116,28 @@ describe('角色配置与温度、已故锁定', () => {
     expect(bad.isError).toBe(true)
     expect((await orch.loadWorld(id)).state.characters[0].state.alive).toBe(true)
   })
+
+  it('角色设定与 MCP 均支持改写内心想法与善恶倾向，并同步前沿快照', async () => {
+    const created = await createWorld()
+    const id = created.project.id
+    const updated = await orch.updateCharacter(id, 'c_1', {
+      mindset: '内心变坏，暗中算计同门以夺镇山印',
+      moral: 'evil'
+    })
+    expect(updated.mindset).toContain('内心变坏')
+    expect(updated.moral).toBe('evil')
+
+    const backend = createMcpBackend(() => orch)
+    const ok = await callMcpTool('world_character_update', {
+      worldId: id, characterId: 'c_1',
+      patch: { mindset: '幡然悔悟，决意守护宗门', moral: 'good' }
+    }, backend)
+    expect(ok.isError).toBeFalsy()
+    const reloaded = await orch.loadWorld(id)
+    expect(reloaded.state.characters[0].mindset).toContain('幡然悔悟')
+    expect(reloaded.state.characters[0].moral).toBe('good')
+    const snap = await orch.getSnapshot(id, reloaded.project.frontier)
+    expect(snap.stateHash).toBe(hashState(reloaded.state))
+    expect(snap.state.characters[0].moral).toBe('good')
+  })
 })

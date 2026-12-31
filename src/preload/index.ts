@@ -19,8 +19,16 @@ const api = {
   },
   settings: {
     get: invoke(IPC.SETTINGS_GET),
-    save: invoke(IPC.SETTINGS_SAVE),
     testModel: invoke(IPC.MODEL_TEST)
+  },
+  providers: {
+    get: invoke(IPC.PROVIDERS_GET),
+    save: invoke(IPC.PROVIDER_SAVE),
+    delete: invoke(IPC.PROVIDER_DELETE),
+    setEnabled: invoke(IPC.PROVIDER_ENABLE),
+    discoverModels: invoke(IPC.MODELS_DISCOVER),
+    setDefaultModel: invoke(IPC.DEFAULT_MODEL_SET),
+    setGenerationDefaults: invoke(IPC.GENERATION_DEFAULTS_SET)
   },
   worlds: {
     list: invoke(IPC.WORLDS_LIST),
@@ -42,7 +50,16 @@ const api = {
     importBundle: invoke(IPC.WORLDS_IMPORT),
     chronicle: invoke(IPC.WORLDS_CHRONICLE),
     chapter: invoke(IPC.WORLDS_CHAPTER),
-    parseCharacters: invoke(IPC.WORLDS_PARSE_CHARACTERS)
+    parseCharacters: invoke(IPC.WORLDS_PARSE_CHARACTERS),
+    parseDraft: invoke(IPC.WORLDS_PARSE_DRAFT),
+    createFromText: invoke(IPC.WORLDS_CREATE_FROM_TEXT)
+  },
+  assistant: {
+    send: invoke(IPC.ASSISTANT_SEND),
+    abort: invoke(IPC.ASSISTANT_ABORT),
+    history: invoke(IPC.ASSISTANT_HISTORY),
+    newSession: invoke(IPC.ASSISTANT_NEW_SESSION),
+    webSearch: invoke(IPC.ASSISTANT_WEB_SEARCH)
   },
   live: {
     start: invoke(IPC.LIVE_START),

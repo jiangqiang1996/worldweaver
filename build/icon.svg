@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+        <!-- 墨色圆角底板 -->
+        <rect x="0" y="0" width="512" height="512" rx="112" fill="#23211d" />
+        <!-- 档案细金框（小尺寸省略，避免糊成一圈） -->
+        <g class="ww-frame">
+          <rect x="30" y="30" width="452" height="452" rx="88" fill="none" stroke="#b89862" stroke-width="7" opacity="0.52" />
+        </g>
+        <!-- 纬线：横向金线（织机之经/纬） -->
+        <path d="M 72 262 H 440" fill="none" stroke="#b89862" stroke-width="28" stroke-linecap="round" />
+        <!-- 经线：纸白色 W 形丝带（WorldWeaver 首字母 + 编织纹） -->
+        <path d="M 112 146 L 178 354 L 256 218 L 334 354 L 400 146"
+              fill="none" stroke="#f2efe7" stroke-width="54" stroke-linecap="round" stroke-linejoin="round" />
+        <!-- 交错：纬线在两处压过 W，形成真实编织的上下关系 -->
+        <g stroke-linecap="butt">
+          <path d="M 118 262 H 174" fill="none" stroke="#23211d" stroke-width="40" />
+          <path d="M 118 262 H 174" fill="none" stroke="#b89862" stroke-width="28" />
+          <path d="M 250 262 H 304" fill="none" stroke="#23211d" stroke-width="40" />
+          <path d="M 250 262 H 304" fill="none" stroke="#b89862" stroke-width="28" />
+        </g>
+        <!-- 朱批印章：右上落款，呼应编年史的朱红批注 -->
+        <g class="ww-seal">
+          <rect x="352" y="62" width="80" height="80" rx="8" fill="#c96a56" />
+          <rect x="364" y="74" width="56" height="56" rx="3" fill="none" stroke="#f2efe7" stroke-width="5" />
+          <path d="M 392 74 V 130 M 364 102 H 420" fill="none" stroke="#f2efe7" stroke-width="5" />
+        </g>
+      </svg>

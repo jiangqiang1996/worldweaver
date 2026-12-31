@@ -202,7 +202,7 @@ describe('配置 × 神谕 × 模型提案的上下文与认知边界数据流',
     const res = await simulateYear({
       ...input(state, cfg, START + 1, {
         decideActions: async () => { throw new Error('down') },
-        divineText: async () => null
+        divineAnalyze: async () => null
       }),
       divine: [
         { commandId: 'cmd_d', rawText: '从此此界禁止斗法', createdAt: '2026-01-01T00:00:00.000Z' },

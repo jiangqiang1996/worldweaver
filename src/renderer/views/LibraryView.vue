@@ -13,6 +13,7 @@
         </n-button>
         <n-button size="small" quaternary @click="toggleTheme">{{ store.theme === 'dark' ? '浅色' : '深色' }}</n-button>
         <n-button size="small" quaternary @click="router.push('/settings')">设置</n-button>
+        <n-button size="small" type="primary" quaternary data-testid="global-assistant-open" @click="assistantOpen = true">全局助手</n-button>
       </div>
     </header>
 
@@ -74,6 +75,25 @@
     <n-modal v-model:show="showRename" preset="dialog" title="重命名世界" positive-text="保存" negative-text="取消" @positive-click="submitRename">
       <n-input v-model:value="renameValue" placeholder="输入新的世界名称" />
     </n-modal>
+
+    <n-button v-if="!assistantOpen" class="ga-toggle" type="primary" size="small" data-testid="global-assistant-fab" @click="assistantOpen = true">
+      全局助手 · 对话创建世界
+    </n-button>
+    <div v-if="assistantOpen" class="ga-drawer" data-testid="global-assistant-drawer">
+      <ChatPanel
+        scope="global"
+        title="全局助手"
+        subtitle="用自然语言创建世界与角色 · 支持联网检索"
+        assistant-name="世界织者"
+        empty-title="用对话创造一个世界"
+        empty-hint="描述世界观、势力与角色，AI 会解析成结构化设定；也可开启联网搜索查资料。"
+        :suggestions="suggestions"
+        draft-key="global-assistant"
+        closable
+        @close="assistantOpen = false"
+        @world-created="onWorldCreated"
+      />
+    </div>
   </div>
 </template>
 
@@ -83,11 +103,18 @@ import { useRouter } from 'vue-router'
 import { useMessage } from 'naive-ui'
 import { api } from '../api'
 import { useWorldStore } from '../stores/world'
+import ChatPanel from '../components/chat/ChatPanel.vue'
 import type { WorldSummary } from '../../preload/api'
 
 const router = useRouter()
 const store = useWorldStore()
 const message = useMessage()
+const assistantOpen = ref(false)
+const suggestions = [
+  '创建一个仙侠世界《天剑纪》，天剑宗与血刀门争夺灵脉，张三，男，三十岁，天剑宗大弟子，性格沉稳',
+  '直接创建一个赛博朋克世界，霓虹城与巨某公司对抗',
+  '联网搜索唐代官制，参考它为我设定一个王朝世界'
+]
 const showRename = ref(false)
 const renameValue = ref('')
 const renamingId = ref('')
@@ -100,6 +127,11 @@ function formatTime(iso: string) {
   catch { return iso }
 }
 function open(id: string) { void router.push(`/world/${id}`) }
+async function onWorldCreated(id: string) {
+  assistantOpen.value = false
+  await store.loadWorlds()
+  open(id)
+}
 function toggleTheme() { store.setTheme(store.theme === 'dark' ? 'light' : 'dark') }
 async function pickWorkspace() {
   try { await store.pickWorkspace(); message.success('工作空间已切换') }

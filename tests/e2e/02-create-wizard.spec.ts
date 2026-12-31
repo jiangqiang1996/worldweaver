@@ -9,6 +9,7 @@ test.beforeEach(async () => {
   session = await launchElectronSession('wizard')
   await navigateTo(session.page, '/create')
   await expect(session.page.getByText('创建世界', { exact: true })).toBeVisible()
+  await session.page.getByText('分步向导', { exact: true }).click()
 })
 test.afterEach(async () => {
   await closeElectronSession(session)

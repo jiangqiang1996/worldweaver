@@ -9,6 +9,10 @@ directories:
 files:
   - out/**/*
   - package.json
+  # 构建输出使用固定文件名；排除历史残留的哈希命名产物，避免打包过期代码
+  - "!out/**/*-????????.js"
+  - "!out/**/*-????????.css"
+  - "!out/**/*-????????.png"
   # 运行时不需要源码映射、类型声明与测试/文档资源，减小安装包体积
   - "!**/*.map"
   - "!**/*.d.ts"
@@ -27,6 +31,7 @@ electronLanguages:
   - zh-CN
 
 win:
+  icon: build/icon.ico
   target:
     - nsis
     - portable
@@ -34,12 +39,14 @@ win:
   artifactName: WorldWeaver-${version}-win-${arch}.${ext}
 
 mac:
+  icon: build/icon.icns
   target:
     - dmg
     - zip
   artifactName: WorldWeaver-${version}-mac-${arch}.${ext}
 
 linux:
+  icon: build/icon.png
   target:
     - AppImage
     - zip

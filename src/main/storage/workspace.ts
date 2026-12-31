@@ -413,6 +413,8 @@ async function updateCharacterUnlocked(
     ...(patch.definitionRaw !== undefined ? { definitionRaw: patch.definitionRaw } : {}),
     ...(patch.profile ? { profile: { ...current.profile, ...patch.profile } } : {}),
     ...(patch.personality !== undefined ? { personality: patch.personality } : {}),
+    ...(patch.mindset !== undefined ? { mindset: patch.mindset } : {}),
+    ...(patch.moral !== undefined ? { moral: patch.moral } : {}),
     ...(patch.goals !== undefined ? { goals: patch.goals } : {}),
     agent: { ...current.agent, ...(patch.agent ?? {}) },
     state: { ...current.state, ...(patch.state ?? {}) }
@@ -549,12 +551,12 @@ async function importWorldBundleUnlocked(root: string, payload: unknown): Promis
   return id
 }
 
-/** 工作空间锁记录：pid + 心跳 + 令牌，兼容旧版仅含 pid 的锁文件。 */
+/** 工作空间锁记录：pid + 心跳 + 令牌（零兼容，缺少令牌视为崩溃残留）。 */
 export interface WorkspaceLockRecord {
   pid: number
-  token?: string
-  startedAt?: number
-  heartbeatAt?: number
+  token: string
+  startedAt: number
+  heartbeatAt: number
 }
 
 export const LOCK_HEARTBEAT_MS = 5_000
@@ -598,7 +600,7 @@ async function windowsProcessName(pid: number): Promise<string | null> {
  * 导致打包后的应用永久无法启动；心跳超时 + 进程名校验可自动接管陈旧锁。
  */
 export async function isWorkspaceLockHolderActive(record: WorkspaceLockRecord): Promise<boolean> {
-  if (!Number.isInteger(record.pid) || record.pid <= 0) return false
+  if (!Number.isInteger(record.pid) || record.pid <= 0 || !record.token || typeof record.heartbeatAt !== 'number') return false
   if (typeof record.heartbeatAt === 'number' && Date.now() - record.heartbeatAt > LOCK_STALE_MS) return false
   if (!pidAlive(record.pid)) return false
   if (process.platform === 'win32') {
@@ -655,7 +657,7 @@ export async function acquireWorkspaceLock(
       released = true
       clearInterval(timer)
       const cur = await readJsonFile<WorkspaceLockRecord>(lockFile).catch(() => undefined)
-      if (cur && (cur.token ? cur.token === token : cur.pid === pid)) await deleteFile(lockFile)
+      if (cur?.token === token) await deleteFile(lockFile)
     }
   }
 }

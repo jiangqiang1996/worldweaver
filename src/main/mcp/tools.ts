@@ -367,7 +367,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
   }),
   defineTool({
     name: 'world_character_update',
-    description: '编辑在世角色档案（姓名、身份、性格、目标、Agent 温度/重要度/启停、寿元）；已故角色不可编辑。',
+    description: '编辑在世角色档案（姓名、身份、性格、内心想法/心性、善恶倾向、目标、Agent 温度/重要度/启停、寿元）；已故角色不可编辑。',
     schema: z.object({
       worldId,
       characterId: z.string().min(1).describe('角色 ID（由 world_characters 获取）'),
@@ -413,7 +413,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
   }),
   defineTool({
     name: 'world_divine',
-    description: '以「上帝视角」下达自然语言神谕，权威生效并生成 source=divine 事件；运行中排队到下一个年份边界。',
+    description: '以「上帝视角」下达任意自然语言神谕；独立代理逐角色分析影响与认知边界并写入对应角色记忆/心性/状态，权威生效且生成 source=divine 事件；运行中排队到下一个年份边界。',
     schema: z.object({ worldId, text: z.string().min(1).max(4000) }),
     run: ({ worldId: id, text }, b) => b.enqueueDivine(id, text)
   }),

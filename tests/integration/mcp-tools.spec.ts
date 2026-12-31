@@ -108,22 +108,24 @@ describe('MCP 世界百科、神谕记录与统计工具', () => {
   })
 
   it('world_divine_commands 返回原文、解释、生效状态并按年份与状态筛选', async () => {
-    const bad = await callTool('world_divine', { worldId, text: '嗯嗯啊啊也许大概可能' })
-    expect(parse(bad).applied).toBe(false)
+    const free = await callTool('world_divine', { worldId, text: '嗯嗯啊啊也许大概可能' })
+    expect(parse(free).applied).toBe(true)
     const ok = await callTool('world_divine', { worldId, text: '从此此界禁止斗法' })
     expect(parse(ok).applied).toBe(true)
 
     const all = parse(await callTool('world_divine_commands', { worldId }))
     expect(all.total).toBe(2)
+    expect(all.commands[0].rawText).toBe('嗯嗯啊啊也许大概可能')
+    expect(all.commands[0].intent.interpretation).toContain('嗯嗯啊啊也许大概可能')
     const applied = parse(await callTool('world_divine_commands', { worldId, status: 'applied', limit: 1 }))
-    expect(applied.total).toBe(1)
+    expect(applied.total).toBe(2)
+    expect(applied.commands.length).toBe(1)
     expect(applied.commands[0].rawText).toBe('从此此界禁止斗法')
     expect(applied.commands[0].intent.interpretation).toContain('神谕立法')
     expect(applied.commands[0].eventIds.length).toBeGreaterThan(0)
 
     const failed = parse(await callTool('world_divine_commands', { worldId, status: 'failed' }))
-    expect(failed.total).toBe(1)
-    expect(failed.commands[0].error).toBeTruthy()
+    expect(failed.total).toBe(0)
     expect(parse(await callTool('world_divine_commands', { worldId, fromYear: 999 })).total).toBe(0)
   })
 

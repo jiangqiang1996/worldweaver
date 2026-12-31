@@ -24,7 +24,7 @@ function fixture() {
   }
   const base = (id: string, name: string, region: string): Character => ({
     id, name, definitionRaw: `${name}，青云宗弟子，性格沉稳，目标是精进修为。`,
-    profile: { age: 30 }, personality: ['沉稳'], goals: [{ text: '精进修为', priority: 1 }],
+    profile: { age: 30 }, personality: ['沉稳'], mindset: '', goals: [{ text: '精进修为', priority: 1 }],
     abilities: { realmIndex: 0, skills: [] }, inventoryItemIds: [], relations: {},
     state: { alive: true, tags: [] }, memory: { knownEventIds: [], privateNotes: [], summary: '' },
     agent: { enabled: true, importance: 'normal' }, lineage: { parentIds: [], childIds: [], generation: 1 }, locationRegionId: region

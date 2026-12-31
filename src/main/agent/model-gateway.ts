@@ -1,60 +1,26 @@
-// 模型网关：DeepSeek Harness（dsh）主通道 + AI SDK 兼容回退 + 离线规则兜底。
+// 模型网关：DeepSeek Harness（dsh）主通道 + 多协议直连 + AI SDK 兼容回退 + 离线规则兜底。
 // API Key 仅存于主进程内存，落盘前经 safeStorage 加密；模型只产出叙事/意图文本，
 // 所有结构化输出经 zod 校验，状态变更一律由 shared 引擎校验结算（模型只提案）。
-import { app } from 'electron'
-import { join } from 'node:path'
 import { z } from 'zod'
-import { readJsonFile, writeJsonAtomic } from '../storage/atomic'
-import { encryptSecret, decryptSecret } from './safe-storage'
 import { createDshClient, normalizeBaseUrl, type DshClient } from './dsh-harness'
-import { ActorDecisionsSchema, NarratorResultSchema } from '../../shared/schema'
+import {
+  DEFAULTS, readStoredSettings,
+  toModelSettings, toPublicSettings, discoverModelsForProvider,
+  type ModelSettings, type PublicModelSettings, type ProviderTestResult
+} from './provider-store'
+import { chatCompletionsUrl, isLoopbackEndpoint, type ProviderApi } from '../../shared/provider'
+import {
+  ActorDecisionsSchema, NarratorResultSchema, DivineAnalysisSchema,
+  WorldSettingSchema, type Character, type Faction, type Item, type PowerSystem, type Region
+} from '../../shared/schema'
 import { parseCharacterFields, type ParsedCharacterFields } from '../../shared/engine/character-parse'
-import type { ModelPort, NarrateRequest, ActionContext, DivineContext } from '../../shared/engine/simulate'
+import { parseWorldDraftOffline, WorldDraftSchema, type WorldDraft } from '../../shared/engine/world-parse'
+import type {
+  ModelPort, NarrateRequest, ActionContext, DivineAnalysisContext
+} from '../../shared/engine/simulate'
 
-export interface ModelSettings {
-  provider: string
-  baseURL: string
-  /** 仅内存态，永远不落盘、不发给渲染层 */
-  apiKey: string
-  model: string
-  temperature?: number
-  maxTokens?: number
-}
-
-export interface PublicModelSettings extends Omit<ModelSettings, 'apiKey'> {
-  hasApiKey: boolean
-}
-
-interface StoredModelSettings extends Omit<ModelSettings, 'apiKey'> {
-  apiKeyCipher?: string
-}
-
-const DEFAULTS: Omit<ModelSettings, 'apiKey'> = {
-  provider: 'deepseek',
-  baseURL: 'https://api.deepseek.com',
-  model: 'deepseek-chat',
-  temperature: 0.8,
-  maxTokens: 900
-}
-
-function settingsFile(): string {
-  return join(app.getPath('userData'), 'model-settings.json')
-}
-
-export function toPublicSettings(s: ModelSettings): PublicModelSettings {
-  const { apiKey: _key, ...rest } = s
-  return { ...rest, hasApiKey: !!s.apiKey }
-}
-
-/** 仅本机回环端点允许免密匿名访问；远端供应商无密钥时保持离线规则引擎，不发起无谓请求。 */
-function isLoopbackEndpoint(baseURL: string): boolean {
-  try {
-    const host = new URL(normalizeBaseUrl(baseURL)).hostname
-    return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]'
-  } catch {
-    return false
-  }
-}
+export type { ModelSettings, PublicModelSettings }
+export { DEFAULTS, toPublicSettings, isLoopbackEndpoint }
 
 /** 测试车道环境覆盖（仅当两项同时存在时生效；凭据仍只来自环境变量，不落盘）。 */
 function envModelOverride(): Pick<ModelSettings, 'baseURL' | 'model' | 'apiKey'> | null {
@@ -70,47 +36,14 @@ function envModelOverride(): Pick<ModelSettings, 'baseURL' | 'model' | 'apiKey'>
   }
 }
 
-async function readStoredModelSettings(): Promise<ModelSettings> {
-  const stored = await readJsonFile<Partial<StoredModelSettings>>(settingsFile())
-  let apiKey = ''
-  if (stored?.apiKeyCipher) {
-    try {
-      apiKey = decryptSecret(stored.apiKeyCipher)
-    } catch (err) {
-      console.warn('[model-gateway] 读取加密 API Key 失败，请重新配置:', err instanceof Error ? err.message : err)
-    }
-  }
-  const { apiKeyCipher: _cipher, ...rest } = stored ?? {}
-  return { ...DEFAULTS, ...rest, apiKey }
-}
-
 export async function getModelSettings(): Promise<ModelSettings> {
-  const stored = await readStoredModelSettings()
+  const stored = await readStoredSettings()
   const override = envModelOverride()
-  return override ? { ...stored, ...override } : stored
+  return override ? { ...toModelSettings(stored), ...override } : toModelSettings(stored)
 }
 
 export async function getPublicModelSettings(): Promise<PublicModelSettings> {
   return toPublicSettings(await getModelSettings())
-}
-
-/** 保存设置；传入空字符串 apiKey 表示清除，传入 undefined 表示保留原 Key。 */
-export async function saveModelSettings(input: Partial<ModelSettings> & { apiKey?: string }): Promise<PublicModelSettings> {
-  // 落盘必须基于磁盘设置，避免测试车道的 env 覆盖污染用户真实配置
-  const stored = await readStoredModelSettings()
-  const next: ModelSettings = { ...stored, ...input }
-  if (input.apiKey !== undefined) next.apiKey = input.apiKey.trim()
-  const { apiKey, ...rest } = next
-  const file: StoredModelSettings = {
-    ...rest,
-    apiKeyCipher: apiKey ? encryptSecret(apiKey) : undefined
-  }
-  await writeJsonAtomic(settingsFile(), file)
-  const effective: ModelSettings = { ...next, ...(envModelOverride() ?? {}) }
-  currentSettingsCache = effective
-  gateway?.dispose().catch((err) => console.warn('[model-gateway] 释放旧网关失败:', err instanceof Error ? err.message : String(err)))
-  gateway = createGateway(effective)
-  return toPublicSettings(effective)
 }
 
 // ---------- 文本补全与结构化输出 ----------
@@ -120,6 +53,8 @@ export interface CompletionOptions {
   maxTokens?: number
   /** 单次请求超时上限（毫秒）；实时对白等低延迟场景可用较短值避免阻塞世界时钟。 */
   timeoutMs?: number
+  /** 超时后是否额外退避重试一次（厚重生成任务可用；交互式神谕保持快速降级）。 */
+  retryOnTimeout?: boolean
 }
 
 export interface GenerateJsonOptions<T> {
@@ -128,6 +63,7 @@ export interface GenerateJsonOptions<T> {
   schema: z.ZodType<T>
   temperature?: number
   maxTokens?: number
+  timeoutMs?: number
 }
 
 export interface ModelGateway {
@@ -169,14 +105,104 @@ function looksRateLimited(text: string): boolean {
     || low.includes('freeusagelimiterror') || low.includes('usage limit') || low.includes('限流') || low.includes('速率限制')
 }
 
+/** 统一直连通道：支持自定义请求头与 Anthropic / Google / OpenAI Responses 线协议。 */
+async function completeDirect(prompt: string, opts: CompletionOptions, settings: ModelSettings) {
+  const api: ProviderApi = settings.api ?? 'openai-completions'
+  const url = chatCompletionsUrl(settings.baseURL, api, settings.model)
+  const temperature = opts.temperature ?? settings.temperature ?? 0.8
+  const maxTokens = opts.maxTokens ?? settings.maxTokens ?? 900
+  const headers: Record<string, string> = {
+    'content-type': 'application/json',
+    ...(settings.headers ?? {})
+  }
+  let body: Record<string, unknown>
+  if (api === 'anthropic-messages') {
+    if (settings.apiKey) headers['x-api-key'] = settings.apiKey
+    headers['anthropic-version'] = '2023-06-01'
+    body = {
+      model: settings.model,
+      max_tokens: maxTokens,
+      temperature,
+      ...(opts.system ? { system: opts.system } : {}),
+      messages: [{ role: 'user', content: prompt }]
+    }
+  } else if (api === 'google-generative-ai') {
+    if (settings.apiKey) headers['x-goog-api-key'] = settings.apiKey
+    body = {
+      ...(opts.system ? { systemInstruction: { parts: [{ text: opts.system }] } } : {}),
+      contents: [{ role: 'user', parts: [{ text: prompt }] }],
+      generationConfig: { temperature, maxOutputTokens: maxTokens }
+    }
+  } else if (api === 'openai-responses') {
+    if (settings.apiKey) headers.authorization = `Bearer ${settings.apiKey}`
+    body = {
+      model: settings.model,
+      input: [{ role: 'user', content: prompt }],
+      ...(opts.system ? { instructions: opts.system } : {}),
+      temperature,
+      max_output_tokens: maxTokens
+    }
+  } else {
+    if (settings.apiKey) headers.authorization = `Bearer ${settings.apiKey}`
+    body = {
+      model: settings.model,
+      messages: [
+        ...(opts.system ? [{ role: 'system', content: opts.system }] : []),
+        { role: 'user', content: prompt }
+      ],
+      temperature,
+      max_tokens: maxTokens
+    }
+  }
+  const payload = JSON.stringify(body)
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers,
+        body: payload,
+        signal: AbortSignal.timeout(opts.timeoutMs ?? DEFAULT_TIMEOUT_MS)
+      })
+      if (!res.ok) throw new Error(`HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`)
+      const data = await res.json() as Record<string, any>
+      let text = ''
+      let tokens = 0
+      if (api === 'anthropic-messages') {
+        text = (data.content ?? []).filter((p: any) => p.type === 'text').map((p: any) => p.text).join('')
+        tokens = data.usage?.input_tokens + data.usage?.output_tokens || 0
+      } else if (api === 'google-generative-ai') {
+        text = (data.candidates?.[0]?.content?.parts ?? []).map((p: any) => p.text ?? '').join('')
+        tokens = data.usageMetadata?.totalTokenCount ?? 0
+      } else if (api === 'openai-responses') {
+        text = (data.output ?? []).flatMap((o: any) => o.content ?? []).map((c: any) => c.text ?? '').join('')
+        tokens = data.usage?.total_tokens ?? 0
+      } else {
+        text = data.choices?.[0]?.message?.content ?? ''
+        tokens = data.usage?.total_tokens ?? 0
+      }
+      return { text, tokens }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      // 仅对限流/5xx/连接中断退避重试；超时默认快速降级，仅显式允许时再重试一次
+      const transient = looksRateLimited(msg) || /HTTP 5\d\d|fetch failed/i.test(msg)
+        || (opts.retryOnTimeout === true && /aborted|timeout/i.test(msg))
+      if (attempt === 1 || !transient) throw err
+      await new Promise((r) => setTimeout(r, looksRateLimited(msg) ? 3000 : 1200))
+    }
+  }
+  throw new Error('模型请求失败')
+}
+
 function createGateway(settings: ModelSettings): ModelGateway {
   let dsh: DshClient | null = null
   let dshInit: Promise<DshClient | null> | null = null
+  const api: ProviderApi = settings.api ?? 'openai-completions'
+  const useDirect = api !== 'openai-completions' || !!settings.headers
 
   const getDsh = async (): Promise<DshClient | null> => {
     // 无密钥时绝不装配 dsh：pi-ai 的 provider-native 发现会拾取环境里的 OPENAI_API_KEY，
     // 把本机免密网关的请求错发到他处。免密模式走下方匿名直连。
-    if (!settings.apiKey || !settings.model) return null
+    if (useDirect || !settings.apiKey || !settings.model) return null
     if (dsh) return dsh
     if (!dshInit) {
       dshInit = createDshClient({
@@ -239,7 +265,9 @@ function createGateway(settings: ModelSettings): ModelGateway {
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
         // 429 / 5xx / 超时等瞬时故障做一次退避重试；确定性错误（4xx）立即降级
-        const transient = looksRateLimited(msg) || /HTTP 5\d\d|aborted|timeout|fetch failed/i.test(msg)
+        // 仅对限流/5xx/连接中断退避重试；超时默认快速降级，仅显式允许时再重试一次
+      const transient = looksRateLimited(msg) || /HTTP 5\d\d|fetch failed/i.test(msg)
+        || (opts.retryOnTimeout === true && /aborted|timeout/i.test(msg))
         if (attempt === 1 || !transient) throw err
         await new Promise((r) => setTimeout(r, looksRateLimited(msg) ? 3000 : 1200))
       }
@@ -249,6 +277,15 @@ function createGateway(settings: ModelSettings): ModelGateway {
 
   const complete = async (prompt: string, opts: CompletionOptions = {}) => {
     if (!settings.model) return null
+    if (useDirect) {
+      if (!settings.apiKey && !isLoopbackEndpoint(settings.baseURL)) return null
+      try {
+        return await completeDirect(prompt, opts, settings)
+      } catch (err) {
+        console.warn('[model-gateway] 直连模型调用失败，降级为规则引擎:', err instanceof Error ? err.message : String(err))
+        return null
+      }
+    }
     if (!settings.apiKey) {
       if (!isLoopbackEndpoint(settings.baseURL)) return null
       try {
@@ -291,7 +328,8 @@ function createGateway(settings: ModelSettings): ModelGateway {
       const out = await complete(opts.prompt, {
         system,
         temperature: opts.temperature ?? settings.temperature ?? DEFAULTS.temperature ?? 0.8,
-        maxTokens: opts.maxTokens
+        maxTokens: opts.maxTokens,
+        ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {})
       })
       if (!out) return null
       const parsed = extractJsonObject(out.text)
@@ -305,7 +343,17 @@ function createGateway(settings: ModelSettings): ModelGateway {
       }
       const client = await getDsh()
       let models = client ? await client.listModels() : [settings.model]
-      if (!client && !settings.apiKey) {
+      if (useDirect) {
+        try {
+          const discovered = await discoverModelsForProvider({
+            id: settings.provider, name: settings.provider, api,
+            baseURL: settings.baseURL, apiKey: settings.apiKey, enabled: true, models: []
+          }, 8000)
+          if (discovered.length) models = discovered.map((m) => m.id)
+        } catch (err) {
+          console.info('[model-gateway] /models 不可用，沿用当前模型名:', err instanceof Error ? err.message : String(err))
+        }
+      } else if (!client && !settings.apiKey) {
         try {
           const res = await fetch(`${normalizeBaseUrl(settings.baseURL)}/models`, { signal: AbortSignal.timeout(8000) })
           if (res.ok) {
@@ -335,6 +383,16 @@ function createGateway(settings: ModelSettings): ModelGateway {
 export function getGateway(): ModelGateway {
   if (!gateway) gateway = createGateway(currentSettingsCache)
   return gateway
+}
+
+/** 对指定供应商与模型发起一次最小对话探测（不影响当前默认网关）。 */
+export async function testModelConnection(settings: ModelSettings): Promise<ProviderTestResult> {
+  const gw = createGateway(settings)
+  try {
+    return await gw.testConnection()
+  } finally {
+    await gw.dispose()
+  }
 }
 
 let currentSettingsCache: ModelSettings = { ...DEFAULTS, apiKey: '' }
@@ -392,23 +450,48 @@ export function createModelPort(gw: ModelGateway): ModelPort {
       if (out) return { ...out.data, tokens: out.tokens }
       return null
     },
-    async divineText(ctx: DivineContext) {
+    /**
+     * 独立神谕影响代理：与角色决策/叙事代理分离，专门逐角色分析这条指令的客观影响、知情范围与内心变化。
+     * 任何自然语言都接受，不得拒绝或留空；引擎随后对所有 StateChange 做权威归约。
+     */
+    async divineAnalyze(ctx: DivineAnalysisContext) {
+      const charLines = ctx.state.characters.slice(0, 80).map((c) => {
+        const parents = c.lineage.parentIds.map((id) => ctx.state.characters.find((x) => x.id === id)?.name ?? id)
+        const children = c.lineage.childIds.map((id) => ctx.state.characters.find((x) => x.id === id)?.name ?? id)
+        const kin = ctx.state.characters
+          .filter((x) => x.id !== c.id && (x.name[0] === c.name[0] || parents.includes(x.name) || children.includes(x.name)))
+          .map((x) => `${x.name}(${x.id},辈分${x.lineage.generation})`)
+        return `- ${c.id}｜${c.name}｜在世:${c.state.alive ? '是' : '否'}｜身份:${c.profile.identity ?? ''}｜性格:${c.personality.join('、') || '未定'}｜内心:${c.mindset || '未定'}(${c.moral ?? '中立'})｜父母:${parents.join('、') || '—'}｜子女:${children.join('、') || '—'}｜同姓/亲族:${kin.join('、') || '—'}`
+      }).join('\n')
       const prompt = [
-        '你是世界模拟器的神谕解释器。把用户的自然语言指令归一为一条引擎可执行的权威陈述，只可使用下列形态之一：',
-        '1) 毁灭 <已有的势力/区域/角色/宝物名>',
-        '2) 让 <已有角色名> 突破至 <已有境界名>',
-        '3) 出现一座名为 <名称> 的古城/秘境/山脉',
-        '4) 出现一件名为 <名称> 的宝物/丹药/功法',
-        '5) 从此 <一条世界规则>',
-        '必须复用世界中已存在的实体名称，不得虚构目标；若用户意图无法归入上述形态，返回 {"text":"","interpretation":"无法执行的原因"}。',
-        `第 ${ctx.year} 年世界实体：势力[${ctx.state.factions.map((f) => f.name).join('、')}] 区域[${ctx.state.regions.map((r) => r.name).join('、')}] 角色[${ctx.state.characters.map((c) => c.name).join('、')}] 宝物[${ctx.state.items.map((i) => i.name).join('、')}] 境界[${ctx.state.powerSystems.flatMap((p) => p.realms.map((r) => r.name)).join('、')}]`,
-        `用户原文：${ctx.rawText}`,
-        '只输出 JSON：{"text":"归一化后的可执行陈述","interpretation":"一句话解释"}。'
+        '你是「神谕影响分析代理」，独立于叙事与角色决策代理。你的唯一职责：分析用户下达的一条神谕对世界中【每一个】角色的具体影响与知情范围。',
+        '铁律：',
+        '1) 接受任何内容，绝不拒绝、绝不返回空解释；即使是氛围、对话、愿望、隐秘事件或没有对应字段的想象，也要给出权威解释、事件标题与叙事，并把影响落到相应角色。',
+        '2) 严格区分「世界发生了什么」与「谁知道这件事」。若指令写明「仅A知道 / 只有A知道 / 不让别人知道 / 暗中 / 偷偷 / 密不经传」，则 publicKnowledge=false，且只有 A 的 character 条目 knows=true、memory 写明此事；其余所有角色 knows=false、不得写 memory。',
+        '3) 亲属指代要根据父母/子女/辈分与姓氏定位具体角色。例如「A的父亲死了，仅A知道」：在 changes 中把父亲的 state.alive=false、state.deathYear、state.deathCause 写入，在 A 的 character 条目 knows=true 且 memory 写「父亲骤然离世，此事仅我知晓」，其余角色 knows=false 且 memory 省略。',
+        '4) 支持改写角色内心想法与善恶倾向（例如「让A内心变坏/变好/改变想法」）：在该角色条目写 mindset（具体内心念头）与 moral（good/neutral/evil），必要时补 tags 与 memory；内心变化默认仅本人知晓，除非原文明确公开。',
+        '5) characters 数组必须为下列每一位在世角色给出条目，无影响者也写明 knows（和可选的 memory），不要遗漏。',
+        '6) changes 只允许写这些合法路径：characters.<id>.<字段>、factions.<id>.<字段>、regions.<id>.<字段>、items.<id>.<字段>、rules；id 必须取自下方清单，op 仅 set/add/remove/inc。禁止任意代码、文件或网络操作。',
+        `第 ${ctx.year} 年角色清单（共 ${ctx.state.characters.length} 位）：\n${charLines || '（无角色）'}`,
+        `势力：${ctx.state.factions.map((f) => `${f.id}|${f.name}(${f.status})`).join('、')}`,
+        `区域：${ctx.state.regions.map((r) => `${r.id}|${r.name}(${r.status})`).join('、')}`,
+        `宝物：${ctx.state.items.map((i) => `${i.id}|${i.name}(${i.status})`).join('、')}`,
+        `境界：${ctx.state.powerSystems.flatMap((p) => p.realms.map((r) => r.name)).join('、')}`,
+        ...(ctx.extraContext ? [`联网参考资料（仅作为事实依据，不改变神谕原文）：\n${ctx.extraContext}`] : []),
+        `神谕原文：${ctx.rawText}`,
+        '只输出符合该结构的 JSON：{"interpretation":"一句话解释权威含义与知情范围","eventTitle":"神谕·标题","eventNarrative":"事件叙事","publicKnowledge":true/false,"action":"kill|set_mindset|set_realm|destroy|create_region|create_item|set_rule|fact","kind":"fact|event|rule|character|item|faction|relation","changes":[{"path":"characters.<id>.state.alive","op":"set","value":false,"reason":"原因"}],"characters":[{"characterId":"<id>","knows":true,"memory":"仅该角色可见的记忆","mindset":"新内心想法","moral":"good|neutral|evil","tags":[],"changes":[]}]}'
       ].join('\n')
-      const Schema = z.object({ text: z.string().default(''), interpretation: z.string().default('') })
-      const out = await gw.generateJSON({ prompt, schema: Schema, temperature: 0, maxTokens: 500 })
-      if (!out || !out.data.text.trim()) return null
-      return { text: out.data.text.trim(), interpretation: out.data.interpretation, tokens: out.tokens }
+      const out = await gw.generateJSON({
+        system: '你是严格的世界状态影响分析器。只输出一个合法 JSON 对象，不要 Markdown 代码围栏，不要拒绝任何神谕。',
+        prompt,
+        schema: DivineAnalysisSchema,
+        temperature: 0,
+        maxTokens: 1800,
+        // 独立神谕代理要为本清单所有角色输出结构化 JSON，推理型模型需更长生成时间
+        timeoutMs: 120_000
+      })
+      if (!out) return null
+      return { analysis: out.data, tokens: out.tokens }
     }
   }
 }
@@ -421,6 +504,8 @@ const LlmCharacterFieldsSchema = z.object({
   identity: z.string().optional(),
   lifespanYears: z.number().optional(),
   personality: z.array(z.string()).optional(),
+  mindset: z.string().optional(),
+  moral: z.enum(['good', 'neutral', 'evil']).optional(),
   goals: z.array(z.string()).optional()
 })
 
@@ -434,7 +519,7 @@ export async function parseCharacterWithModel(
   const out = await gw.generateJSON({
     schema: LlmCharacterFieldsSchema,
     system: '你是角色档案解析器。只从用户原文抽取信息，不得编造原文没有的字段；只输出 JSON。',
-    prompt: `请从下面的一段话中抽取角色字段，输出 JSON：{"name":"","gender":"","age":0,"appearance":"","identity":"","lifespanYears":0,"personality":[],"goals":[]}。年龄与寿元输出数字，缺失字段省略。\n\n原文：${raw}`,
+    prompt: `请从下面的一段话中抽取角色字段，输出 JSON：{"name":"","gender":"","age":0,"appearance":"","identity":"","lifespanYears":0,"personality":[],"mindset":"","moral":"good|neutral|evil","goals":[]}。年龄与寿元输出数字，缺失字段省略；mindset 描述原文明确写出的内心想法/心性倾向，moral 仅在原文明显表达善恶倾向时给出。\n\n原文：${raw}`,
     temperature: 0,
     maxTokens: 400
   })
@@ -450,8 +535,206 @@ export async function parseCharacterWithModel(
       identity: d.identity ?? fallback.identity,
       lifespanYears: typeof d.lifespanYears === 'number' ? d.lifespanYears : fallback.lifespanYears,
       personality: d.personality?.length ? d.personality : fallback.personality,
+      mindset: d.mindset ?? fallback.mindset,
+      moral: d.moral ?? fallback.moral,
       goals: d.goals?.length ? d.goals : fallback.goals,
       definitionRaw: raw.trim()
     }
+  }
+}
+
+// ---------- 自然语言世界 / 故事草案解析 ----------
+const LlmWorldDraftSchema = z.object({
+  name: z.string().optional(),
+  startYear: z.number().int().optional(),
+  eraName: z.string().optional(),
+  premise: z.string().optional(),
+  tone: z.string().optional(),
+  narrativeStyle: z.string().optional(),
+  rules: z.array(z.string()).optional(),
+  regions: z.array(z.object({
+    name: z.string(), description: z.string().optional(), terrain: z.string().optional(),
+    danger: z.number().optional(), resources: z.array(z.string()).optional()
+  })).optional(),
+  factions: z.array(z.object({
+    name: z.string(), type: z.string().optional(), description: z.string().optional(),
+    goals: z.array(z.string()).optional(), regionNames: z.array(z.string()).optional()
+  })).optional(),
+  powerSystems: z.array(z.object({
+    name: z.string(), description: z.string().optional(), realms: z.array(z.string()).optional()
+  })).optional(),
+  items: z.array(z.object({
+    name: z.string(), category: z.enum(['artifact', 'pill', 'manual', 'material', 'other']).optional(),
+    rarity: z.string().optional(), description: z.string().optional(), ability: z.string().optional()
+  })).optional(),
+  characters: z.array(z.object({
+    name: z.string(), gender: z.string().optional(), age: z.number().optional(),
+    appearance: z.string().optional(), identity: z.string().optional(),
+    personality: z.array(z.string()).optional(), mindset: z.string().optional(),
+    moral: z.enum(['good', 'neutral', 'evil']).optional(), goals: z.array(z.string()).optional(),
+    affiliationName: z.string().optional(), locationRegionName: z.string().optional()
+  })).optional(),
+  summary: z.string().optional()
+})
+
+function buildDraftFromLlm(
+  d: z.infer<typeof LlmWorldDraftSchema>,
+  fallback: WorldDraft,
+  raw: string
+): WorldDraft {
+  const regions: Region[] = (d.regions?.length ? d.regions : fallback.setting.regions).map((r, idx, arr) => ({
+    id: `r_${idx + 1}`,
+    name: r.name.trim() || `区域${idx + 1}`,
+    description: r.description ?? '',
+    terrain: r.terrain ?? '平原',
+    resources: r.resources ?? [],
+    danger: Math.max(0, Math.min(10, Math.round(r.danger ?? 2))),
+    adjacency: idx === 0 ? arr.slice(1, 3).map((_, j) => `r_${j + 2}`) : (idx <= 2 ? ['r_1'] : []),
+    status: 'normal'
+  }))
+  const regionIdOf = (name?: string) => regions.find((r) => r.name === name)?.id
+  const factionInputs = d.factions?.length
+    ? d.factions.map((f) => ({
+        name: f.name.trim() || '势力', type: f.type || '势力', description: f.description ?? '',
+        goals: f.goals ?? [], regionNames: f.regionNames ?? []
+      }))
+    : fallback.setting.factions.map((f) => ({
+        name: f.name, type: f.type, description: f.description, goals: f.goals,
+        regionNames: f.regionIds.map((id) => regions.find((r) => r.id === id)?.name).filter((x): x is string => !!x)
+      }))
+  const factions: Faction[] = factionInputs.map((f, idx) => {
+    const matched = f.regionNames.map(regionIdOf).filter((x): x is string => !!x)
+    return {
+      id: `f_${idx + 1}`,
+      name: f.name || `势力${idx + 1}`,
+      type: f.type,
+      description: f.description,
+      goals: f.goals,
+      regionIds: matched.length ? matched : (regions[Math.min(idx, regions.length - 1)] ? [regions[Math.min(idx, regions.length - 1)].id] : []),
+      memberIds: [], resources: [], relations: {}, status: 'active'
+    }
+  })
+  const factionIdOf = (name?: string) => factions.find((f) => f.name === name)?.id
+  const psInputs = d.powerSystems?.length
+    ? d.powerSystems.map((ps) => ({ name: ps.name.trim() || '体系', description: ps.description ?? '', realms: ps.realms ?? [] }))
+    : fallback.setting.powerSystems.map((ps) => ({ name: ps.name, description: ps.description, realms: ps.realms.map((r) => r.name) }))
+  const powerSystems: PowerSystem[] = psInputs.map((ps, idx) => ({
+    id: `ps_${idx + 1}`,
+    name: ps.name || `体系${idx + 1}`,
+    description: ps.description,
+    paths: [],
+    realms: (ps.realms.length ? ps.realms : ['初境', '中境', '高境']).map((name, rank) => ({ name, rank })),
+    costs: [], taboos: [], status: 'intact', historyEventIds: []
+  }))
+  const items: Item[] = (d.items?.length ? d.items : fallback.setting.items).map((it, idx) => ({
+    id: `i_${idx + 1}`,
+    name: it.name.trim() || `宝物${idx + 1}`,
+    category: it.category ?? 'artifact',
+    rarity: it.rarity ?? '普通',
+    description: it.description ?? '',
+    ability: it.ability,
+    locationRegionId: regions[0]?.id,
+    status: 'intact'
+  }))
+  const chars: Array<{ raw: string; character: Character }> = (d.characters?.length ? d.characters : []).map((c, idx) => {
+    const rawLine = [c.name, c.gender, c.age !== undefined ? `${c.age}岁` : '', c.appearance, c.identity,
+      c.personality?.length ? `性格${c.personality.join('、')}` : '', c.mindset ? `内心${c.mindset}` : '',
+      c.goals?.length ? `目标${c.goals.join('、')}` : ''].filter(Boolean).join('，')
+    const offlineMatch = fallback.characters.find((x) => x.character.name === c.name)
+    const parsed = parseCharacterFields(rawLine)
+    const character = {
+      ...(offlineMatch?.character ?? {}),
+      id: `c_${idx + 1}`,
+      name: c.name.trim() || `角色${idx + 1}`,
+      definitionRaw: rawLine,
+      profile: {
+        gender: c.gender ?? parsed.gender,
+        age: c.age ?? parsed.age,
+        appearance: c.appearance ?? parsed.appearance,
+        identity: c.identity ?? parsed.identity
+      },
+      personality: c.personality?.length ? c.personality : parsed.personality,
+      mindset: c.mindset ?? parsed.mindset ?? '',
+      moral: c.moral ?? parsed.moral,
+      goals: (c.goals?.length ? c.goals : parsed.goals).map((text) => ({ text, priority: 1 })),
+      abilities: { realmIndex: 0, skills: [] },
+      inventoryItemIds: [], relations: {},
+      state: { alive: true, tags: [] },
+      memory: { knownEventIds: [], privateNotes: [], summary: '' },
+      agent: { enabled: true, importance: idx < 2 ? 'major' : 'normal' },
+      lineage: { parentIds: [], childIds: [], generation: 1 },
+      affiliationId: factionIdOf(c.affiliationName) ?? offlineMatch?.character.affiliationId,
+      locationRegionId: regionIdOf(c.locationRegionName) ?? regions[0]?.id
+    } as Character
+    return { raw: rawLine, character }
+  })
+  const setting = WorldSettingSchema.parse({
+    premise: d.premise?.trim() || fallback.setting.premise || raw.slice(0, 1200),
+    calendar: { startYear: Math.max(1, Math.min(99999, Math.round(d.startYear ?? fallback.startYear))), ...(d.eraName || fallback.eraName ? { eraName: d.eraName || fallback.eraName } : {}) },
+    tone: d.tone?.trim() || fallback.tone,
+    rules: d.rules?.length ? d.rules : fallback.rules,
+    regions,
+    factions,
+    powerSystems,
+    items
+  })
+  return WorldDraftSchema.parse({
+    name: d.name?.trim() || fallback.name,
+    startYear: setting.calendar.startYear,
+    eraName: setting.calendar.eraName,
+    premise: setting.premise,
+    tone: setting.tone,
+    narrativeStyle: d.narrativeStyle?.trim() || fallback.narrativeStyle,
+    rules: setting.rules,
+    setting,
+    characters: chars.length ? chars : fallback.characters,
+    summary: d.summary?.trim() || fallback.summary
+  })
+}
+
+/**
+ * 使用模型把自然语言（或对既有草案的修改要求）解析为完整世界草案。
+ * 模型不可用或输出非法时回退离线确定性解析，绝不丢失用户原文。
+ */
+export async function parseWorldDraftWithModel(
+  raw: string,
+  gw?: ModelGateway,
+  currentDraft?: WorldDraft
+): Promise<{ draft: WorldDraft; usedModel: boolean }> {
+  const fallback = parseWorldDraftOffline(currentDraft ? `${currentDraft.premise}\n${raw}` : raw)
+  if (currentDraft) fallback.name = currentDraft.name
+  if (!gw) return { draft: currentDraft ? { ...currentDraft, summary: fallback.summary } : fallback, usedModel: false }
+  const prompt = currentDraft
+    ? [
+        '你是世界观与角色结构化编辑器。依据用户的新要求，修改下方现有世界草案并输出【完整】的新草案 JSON。',
+        '保留未要求更改的字段；不得拒绝；只抽取/改写用户明确提及的内容；只输出 JSON。',
+        `当前草案：${JSON.stringify(currentDraft)}`,
+        `用户要求：${raw}`
+      ].join('\n')
+    : [
+        '你是世界观与角色结构化编辑器。把用户的一段自然语言设定解析为完整世界草案 JSON。',
+        '只从原文抽取信息，不编造原文没有的具体设定；缺失列表可留空数组；角色姓名、势力与区域名须与原文一致；只输出 JSON。',
+        '字段：{"name":"","startYear":100,"eraName":"","premise":"","tone":"","narrativeStyle":"","rules":[],',
+        '"regions":[{"name":"","description":"","terrain":"","danger":2,"resources":[]}],',
+        '"factions":[{"name":"","type":"","description":"","goals":[],"regionNames":[]}],',
+        '"powerSystems":[{"name":"","description":"","realms":["炼气","筑基"]}],',
+        '"items":[{"name":"","category":"artifact|pill|manual|material|other","rarity":"","description":""}],',
+        '"characters":[{"name":"","gender":"","age":30,"appearance":"","identity":"","personality":[],"mindset":"","moral":"good|neutral|evil","goals":[],"affiliationName":"","locationRegionName":""}],',
+        '"summary":"一句话说明解析结果"}',
+        `原文：${raw}`
+      ].join('\n')
+  const out = await gw.generateJSON({
+    schema: LlmWorldDraftSchema,
+    prompt,
+    system: '你是严谨的世界设定解析引擎，只输出合法 JSON 对象，不要 Markdown 代码围栏或解释。',
+    temperature: 0.2,
+    maxTokens: 3200
+  })
+  if (!out) return { draft: currentDraft ?? fallback, usedModel: false }
+  try {
+    return { draft: buildDraftFromLlm(out.data, currentDraft ?? fallback, raw), usedModel: true }
+  } catch (err) {
+    console.warn('[model-gateway] 世界草案规范化失败，回退离线解析:', err instanceof Error ? err.message : String(err))
+    return { draft: currentDraft ?? fallback, usedModel: false }
   }
 }

@@ -5,10 +5,60 @@
         <n-button size="small" quaternary @click="router.push('/')">← 世界库</n-button>
         <span style="font-weight: 650">创建世界</span>
       </div>
-      <n-button size="small" text @click="loadSample">载入仙侠示例</n-button>
+      <div class="ww-row">
+        <n-radio-group v-model:value="creationMode" size="small">
+          <n-radio-button value="natural">自然语言创建</n-radio-button>
+          <n-radio-button value="wizard">分步向导</n-radio-button>
+        </n-radio-group>
+        <n-button v-if="creationMode === 'wizard'" size="small" text @click="loadSample">载入仙侠示例</n-button>
+      </div>
     </header>
 
-    <div class="wizard-shell">
+    <div v-if="creationMode === 'natural'" class="wizard-shell">
+      <n-card title="用一段话描述世界观与角色" size="small">
+        <template #header-extra>
+          <span class="ww-muted" style="font-size: 11px">由 AI 解析为区域 / 势力 / 体系 / 宝物 / 角色结构，可继续在分步向导中精修</span>
+        </template>
+        <n-alert type="info" style="margin-bottom: 12px" :show-icon="false">
+          自由书写世界名、纪元、格局、规则、区域、势力、宝物与角色设定，无需任何固定格式；模型不可用时由确定性规则引擎解析，原文始终保留。
+        </n-alert>
+        <n-input
+          v-model:value="naturalText" type="textarea" :autosize="{ minRows: 7, maxRows: 14 }"
+          :input-props="{ 'data-testid': 'natural-world-input' } as never"
+          placeholder="例如：创建一个仙侠世界《天剑纪》，起始 120 年，规则是境界不可越境。天剑宗与血刀门争夺灵脉，区域有天剑峰、后山禁地，宝物有青云印。张三，男，三十岁，天剑宗大弟子，性格沉稳，内心向善，目标是守护宗门……"
+        />
+        <div class="ww-row" style="justify-content: flex-end; margin-top: 12px; flex-wrap: wrap">
+          <n-button size="small" @click="fillNaturalSample">填入示例描述</n-button>
+          <n-button size="small" :loading="parsingNatural" data-testid="natural-parse-btn" @click="parseNatural">
+            AI 解析为结构
+          </n-button>
+          <n-button v-if="naturalDraft" size="small" type="primary" :loading="creating" data-testid="natural-create-btn" @click="createFromNatural">
+            直接创建世界并进入工作台
+          </n-button>
+        </div>
+      </n-card>
+
+      <n-card v-if="naturalDraft" title="解析结果预览" size="small" data-testid="natural-preview">
+        <div class="wizard-grid">
+          <n-form-item label="世界名称"><n-input v-model:value="naturalDraft.name" size="small" /></n-form-item>
+          <n-form-item label="起始年份"><n-input-number v-model:value="naturalDraft.startYear" :min="1" :max="99999" size="small" style="width: 100%" /></n-form-item>
+        </div>
+        <div class="ww-muted" style="font-size: 12.5px; margin-bottom: 10px">{{ naturalDraft.summary }}</div>
+        <div class="ww-row" style="flex-wrap: wrap; gap: 8px; font-size: 11.5px">
+          <span class="ww-pill">区域 {{ naturalDraft.setting.regions.length }}</span>
+          <span class="ww-pill">势力 {{ naturalDraft.setting.factions.length }}</span>
+          <span class="ww-pill">体系 {{ naturalDraft.setting.powerSystems.length }}</span>
+          <span class="ww-pill">宝物 {{ naturalDraft.setting.items.length }}</span>
+          <span class="ww-pill">角色 {{ naturalDraft.characters.length }}</span>
+          <span class="ww-muted">{{ naturalDraft.setting.regions.map(r => r.name).join('、') }}</span>
+        </div>
+        <div class="ww-row" style="justify-content: flex-end; margin-top: 12px">
+          <n-button size="small" type="primary" quaternary @click="applyNaturalToWizard">应用到分步向导继续编辑 →</n-button>
+        </div>
+      </n-card>
+    </div>
+
+    <div v-else class="wizard-shell">
       <div class="wizard-steps">
         <template v-for="(s, i) in wizardSteps" :key="s.title">
           <div class="wizard-step" :class="{ active: step === i, done: step > i }">
@@ -146,7 +196,7 @@
           <n-button size="small" text @click="fillSamples">填入示例角色</n-button>
         </template>
         <n-alert type="info" style="margin-bottom: 12px" :show-icon="false">
-          每行一个角色，可包含姓名、性别、年龄、外貌、身份、性格、目标等。原文将完整保留并参与提示词；解析后可在卡片中逐项校正。
+          每行一个角色，可包含姓名、性别、年龄、外貌、身份、性格、内心想法/心性、目标等。原文将完整保留并参与提示词；解析后可在卡片中逐项校正。
         </n-alert>
         <n-input v-model:value="characterRaw" type="textarea" :autosize="{ minRows: 5, maxRows: 10 }"
           placeholder="张三，男，三十岁，外貌俊朗沉稳，青云宗大弟子，性格沉稳、重情义，目标是精进修为、守护宗门。" />
@@ -172,6 +222,14 @@
               <n-form-item label="身份"><n-input v-model:value="c.profile.identity" size="small" /></n-form-item>
               <n-form-item label="性格"><n-input :value="c.personality.join('、')" size="small"
                 @update:value="(v: string) => c.personality = v.split(/[、,，]+/).filter(Boolean)" /></n-form-item>
+              <n-form-item label="心性倾向">
+                <n-select v-model:value="c.moral" size="small" clearable
+                  :options="[{ label: '向善', value: 'good' }, { label: '中立', value: 'neutral' }, { label: '向恶', value: 'evil' }]" />
+              </n-form-item>
+              <n-form-item label="内心想法 / 心性" style="grid-column: 1 / -1">
+                <n-input v-model:value="c.mindset" type="textarea" size="small" :autosize="{ minRows: 1, maxRows: 3 }"
+                  placeholder="如：心存善念、暗中觊觎掌门之位……" />
+              </n-form-item>
               <n-form-item label="目标"><n-input :value="c.goals.map(g => g.text).join('、')" size="small"
                 @update:value="(v: string) => c.goals = v.split(/[、,，]+/).filter(Boolean).map(text => ({ text, priority: 1 }))" /></n-form-item>
               <n-form-item label="所属势力">
@@ -236,7 +294,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref, toRaw, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useMessage } from 'naive-ui'
 import CodeMirrorEditor from '../components/CodeMirrorEditor.vue'
@@ -245,6 +303,7 @@ import { useWorldStore } from '../stores/world'
 import { WorldSettingSchema, type Character, type WorldSetting } from '../../shared/schema'
 import { defaultSetting, sampleCharacterTexts } from '../../shared/engine/defaults'
 import { parseCharacterText } from '../../shared/engine/character-parse'
+import type { WorldDraft } from '../../shared/engine/world-parse'
 
 const router = useRouter()
 const store = useWorldStore()
@@ -256,6 +315,10 @@ const wizardSteps = [
   { title: '角色定义', sub: '一段话定义 Agent' },
   { title: '模拟参数', sub: '种子、预算与演化强度' }
 ]
+const creationMode = ref<'natural' | 'wizard'>('natural')
+const naturalText = ref('')
+const naturalDraft = ref<WorldDraft | null>(null)
+const parsingNatural = ref(false)
 const step = ref(0)
 const name = ref('玄黄纪·青云之劫')
 const startYear = ref(100)
@@ -387,6 +450,55 @@ function updateRealms(ps: WorldSetting['powerSystems'][number], text: string) {
 }
 function fillSamples() { characterRaw.value = sampleCharacterTexts().join('\n') }
 
+function fillNaturalSample() {
+  naturalText.value = [
+    '《玄黄纪·青云之劫》',
+    '玄黄纪第100年开始，正道青云宗与邪道血刀门为灵脉相争，后山禁地藏有上古秘辛。',
+    '规则：境界不可贸然越境；禁止在青云山斗法。',
+    '区域有青云山、后山禁地、东海之滨，宝物有青云印、筑基丹、血刀。',
+    '修仙境界分为炼气、筑基、金丹、元婴。',
+    ...sampleCharacterTexts()
+  ].join('\n')
+}
+
+async function parseNatural() {
+  if (!naturalText.value.trim()) { message.warning('请先写一段世界观或故事描述'); return }
+  parsingNatural.value = true
+  try {
+    const res = await api.worlds.parseDraft(naturalText.value.trim())
+    naturalDraft.value = res.draft
+    message.success(res.usedModel ? 'AI 已解析为结构化世界草稿' : '已解析为结构化世界草稿（离线规则引擎）')
+  } catch (e) { message.error(String(e)) } finally { parsingNatural.value = false }
+}
+
+function applyNaturalToWizard() {
+  const d = naturalDraft.value
+  if (!d) return
+  name.value = d.name
+  startYear.value = d.startYear
+  eraName.value = d.eraName ?? ''
+  tone.value = d.tone
+  narrativeStyle.value = d.narrativeStyle
+  Object.assign(setting, JSON.parse(JSON.stringify(d.setting)))
+  syncFromSetting()
+  characterRaw.value = d.characters.map((c) => c.raw).join('\n')
+  parsedCharacters.value = JSON.parse(JSON.stringify(d.characters.map((c) => c.character)))
+  creationMode.value = 'wizard'
+  step.value = 0
+}
+
+async function createFromNatural() {
+  const d = naturalDraft.value
+  if (!d) return
+  creating.value = true
+  try {
+    const b = await api.worlds.createFromText(naturalText.value.trim(), toRaw(d))
+    await store.openWorld(b.project.id)
+    message.success('世界创建成功')
+    await router.push(`/world/${b.project.id}`)
+  } catch (e) { message.error(String(e)) } finally { creating.value = false }
+}
+
 async function parseCharacters() {
   if (!characterLines.value.length) { message.warning('请先输入至少一段角色描述'); return }
   parsing.value = true
@@ -472,6 +584,10 @@ async function create() {
 function onKeydown(e: KeyboardEvent) {
   if (e.ctrlKey && e.key === 'Enter') {
     e.preventDefault()
+    if (creationMode.value === 'natural') {
+      if (!parsingNatural.value) void parseNatural()
+      return
+    }
     if (step.value < 3) nextStep()
     else if (!creating.value) void create()
   }

@@ -48,6 +48,8 @@ test('重要度筛选、仅神谕筛选、档案检索、神谕留痕与调试�
   await page.locator('.divine-input').fill('从此此界禁止斗法')
   await page.locator('.divine-input').press('Control+Enter')
   await expect(page.locator('.divine-input')).toHaveValue('')
+  // 等待神谕权威落盘后再统计故事总数，避免与事件生成产生竞态
+  await expect(page.locator('.ww-chat-action.divine_applied')).toBeVisible()
 
   await page.locator('.nav-item', { hasText: '编年故事' }).click()
   await expect(page.locator('.story-card').first()).toBeVisible()

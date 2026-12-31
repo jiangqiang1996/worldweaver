@@ -92,7 +92,8 @@ export async function findFreePort(): Promise<number> {
 /** 在设置页开启 MCP HTTP 服务，返回端点与 Bearer 令牌。 */
 export async function startMcpInSettings(page: Page, port: number): Promise<{ endpoint: string; token: string }> {
   await page.evaluate(() => { window.location.hash = '#/settings' })
-  const mcpSection = page.locator('.wizard-section').filter({ hasText: '开放 HTTP MCP 服务' })
+  await page.getByTestId('settings-nav-mcp').click()
+  const mcpSection = page.locator('.wizard-section')
   await expect(mcpSection.getByText('已停止')).toBeVisible()
   if (!(await mcpSection.locator('.n-switch').first().getAttribute('class'))?.includes('n-switch--active')) {
     await mcpSection.locator('.n-switch').first().click()
@@ -139,6 +140,7 @@ export function mcpToolResult(response: any): string {
     throw new Error(`MCP HTTP ${response.status}：${JSON.stringify(result)}`)
   }
   if (result?.error) throw new Error(`MCP RPC 错误：${JSON.stringify(result.error)}`)
+  if (result?.result?.isError) throw new Error(`MCP 工具执行失败：${String(result.result.content?.[0]?.text ?? '')}`)
   const content = result?.result?.content
   if (!Array.isArray(content) || !content[0]?.text) throw new Error(`MCP 工具返回异常：${JSON.stringify(result)}`)
   return String(content[0].text)

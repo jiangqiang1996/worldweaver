@@ -1,0 +1,265 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>世界织者 WorldWeaver · 图标设计与导出</title>
+  <style>
+    :root {
+      --paper: #f2efe7;
+      --surface: #fbf9f3;
+      --ink: #24211c;
+      --muted: #726b5f;
+      --border: #d9d2c4;
+      --accent: #9a3b2c;
+      --gold: #8a6b3d;
+      --serif: "Songti SC", "STSong", "Noto Serif CJK SC", "SimSun", Georgia, serif;
+      --sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; padding: 0; }
+    body {
+      background: var(--paper);
+      color: var(--ink);
+      font-family: var(--sans);
+      font-size: 13px;
+      line-height: 1.6;
+    }
+    /* 渲染模式：只输出指定尺寸的透明底图标，供 Electron 截图导出 PNG */
+    body.render-mode {
+      margin: 0;
+      padding: 0;
+      background: transparent;
+      overflow: hidden;
+    }
+    body.render-mode .board { display: none; }
+    body.render-mode #stage {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      margin: 0;
+      background: transparent;
+    }
+    #stage { display: none; }
+    #stage svg { display: block; width: 100%; height: 100%; }
+
+    .board { max-width: 1080px; margin: 0 auto; padding: 40px 28px 64px; }
+    header { border-bottom: 1px solid var(--border); padding-bottom: 20px; margin-bottom: 28px; }
+    .kicker { font-size: 11px; letter-spacing: .16em; text-transform: uppercase; color: var(--gold); }
+    h1 { font-family: var(--serif); font-size: 28px; font-weight: 600; margin: 6px 0 6px; letter-spacing: .02em; }
+    header p { margin: 0; color: var(--muted); }
+    .section-title {
+      font-family: var(--serif); font-size: 16px; font-weight: 600;
+      margin: 0 0 14px; padding-bottom: 8px; border-bottom: 1px solid var(--border);
+    }
+    .hero {
+      display: grid; grid-template-columns: 320px 1fr; gap: 36px; align-items: center;
+      background: var(--surface); border: 1px solid var(--border); border-radius: 3px; padding: 28px;
+    }
+    .hero-icon { width: 260px; height: 260px; }
+    .hero-icon svg { width: 100%; height: 100%; display: block; }
+    .specs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 20px; margin-top: 16px; }
+    .spec { border-left: 2px solid var(--border); padding-left: 10px; }
+    .spec b { display: block; font-size: 11px; letter-spacing: .08em; color: var(--muted); font-weight: 600; }
+    .spec span { font-family: var(--mono); font-size: 12px; color: var(--ink); }
+    .swatches { display: flex; gap: 8px; margin-top: 18px; }
+    .swatch { display: flex; align-items: center; gap: 6px; font-family: var(--mono); font-size: 11px; color: var(--muted); }
+    .swatch i { width: 14px; height: 14px; border-radius: 2px; border: 1px solid rgba(36,33,28,.15); display: inline-block; }
+
+    .sizes { margin-top: 30px; }
+    .size-grid { display: flex; flex-wrap: wrap; gap: 18px; align-items: flex-end; }
+    .size-cell { text-align: center; }
+    .size-cell .frame {
+      display: flex; align-items: center; justify-content: center;
+      background: var(--surface); border: 1px solid var(--border); border-radius: 3px;
+      padding: 12px; margin-bottom: 6px;
+    }
+    .size-cell.dark .frame { background: #23211d; border-color: #3a352e; }
+    .size-cell label { font-family: var(--mono); font-size: 11px; color: var(--muted); }
+    .actions { margin-top: 30px; display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+    button {
+      font-family: var(--sans); font-size: 12px; cursor: pointer;
+      padding: 8px 14px; border: 1px solid var(--border); border-radius: 2px;
+      background: var(--surface); color: var(--ink);
+    }
+    button:hover { border-color: var(--accent); color: var(--accent); }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #fbf9f3; }
+    button.primary:hover { background: #7e2f22; color: #fff; }
+    select {
+      font-family: var(--mono); font-size: 12px; padding: 8px 10px;
+      background: var(--surface); color: var(--ink); border: 1px solid var(--border); border-radius: 2px;
+    }
+    .note { margin-top: 14px; color: var(--muted); font-size: 12px; }
+    code { font-family: var(--mono); background: var(--surface); border: 1px solid var(--border); padding: 1px 5px; border-radius: 2px; }
+  </style>
+</head>
+<body>
+  <!-- 唯一图形源：512 网格，深墨圆角印章 + 交织 W 丝线 + 朱红落款印 -->
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="0" height="0" style="position:absolute" aria-hidden="true">
+    <defs>
+      <symbol id="ww-icon" viewBox="0 0 512 512" data-ww-source>
+        <!-- 墨色圆角底板 -->
+        <rect x="0" y="0" width="512" height="512" rx="112" fill="#23211d" />
+        <!-- 档案细金框（小尺寸省略，避免糊成一圈） -->
+        <g class="ww-frame">
+          <rect x="30" y="30" width="452" height="452" rx="88" fill="none" stroke="#b89862" stroke-width="7" opacity="0.52" />
+        </g>
+        <!-- 纬线：横向金线（织机之经/纬） -->
+        <path d="M 72 262 H 440" fill="none" stroke="#b89862" stroke-width="28" stroke-linecap="round" />
+        <!-- 经线：纸白色 W 形丝带（WorldWeaver 首字母 + 编织纹） -->
+        <path d="M 112 146 L 178 354 L 256 218 L 334 354 L 400 146"
+              fill="none" stroke="#f2efe7" stroke-width="54" stroke-linecap="round" stroke-linejoin="round" />
+        <!-- 交错：纬线在两处压过 W，形成真实编织的上下关系 -->
+        <g stroke-linecap="butt">
+          <path d="M 118 262 H 174" fill="none" stroke="#23211d" stroke-width="40" />
+          <path d="M 118 262 H 174" fill="none" stroke="#b89862" stroke-width="28" />
+          <path d="M 250 262 H 304" fill="none" stroke="#23211d" stroke-width="40" />
+          <path d="M 250 262 H 304" fill="none" stroke="#b89862" stroke-width="28" />
+        </g>
+        <!-- 朱批印章：右上落款，呼应编年史的朱红批注 -->
+        <g class="ww-seal">
+          <rect x="352" y="62" width="80" height="80" rx="8" fill="#c96a56" />
+          <rect x="364" y="74" width="56" height="56" rx="3" fill="none" stroke="#f2efe7" stroke-width="5" />
+          <path d="M 392 74 V 130 M 364 102 H 420" fill="none" stroke="#f2efe7" stroke-width="5" />
+        </g>
+      </symbol>
+    </defs>
+  </svg>
+
+  <div id="stage"></div>
+
+  <main class="board">
+    <header>
+      <div class="kicker">WorldWeaver · Application Icon</div>
+      <h1>世界织者 · 应用图标</h1>
+      <p>墨底印章承载纸白 W 形织线与金色纬线，右上朱红落款；与「纸墨、朱批、细线」的编年史视觉一致。</p>
+    </header>
+
+    <section class="hero">
+      <div class="hero-icon" data-icon="512"></div>
+      <div>
+        <div class="section-title">设计说明</div>
+        <p style="margin:0;color:var(--muted)">
+          <b style="color:var(--ink)">W 形织线</b>：既是 WorldWeaver 首字母，也是织机穿梭的经线；<br />
+          <b style="color:var(--ink)">横向金线</b>：两处上压、两处下穿，表达多角色共同编织世界编年史；<br />
+          <b style="color:var(--ink)">朱红方印</b>：取意档案朱批与落款，强化「编年史」识别；<br />
+          <b style="color:var(--ink)">深墨圆角底</b>：贴合应用深色标题栏与纸墨配色，在浅/深桌面均清晰。
+        </p>
+        <div class="specs">
+          <div class="spec"><b>画布</b><span>512 × 512 · 圆角 112</span></div>
+          <div class="spec"><b>平台</b><span>ICO / ICNS / PNG</span></div>
+          <div class="spec"><b>产物</b><span>build/icon.*</span></div>
+          <div class="spec"><b>小尺寸优化</b><span>≤32px 去细框与印纹</span></div>
+        </div>
+        <div class="swatches">
+          <span class="swatch"><i style="background:#23211d"></i>#23211d</span>
+          <span class="swatch"><i style="background:#f2efe7"></i>#f2efe7</span>
+          <span class="swatch"><i style="background:#b89862"></i>#b89862</span>
+          <span class="swatch"><i style="background:#c96a56"></i>#c96a56</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="sizes">
+      <h2 class="section-title">多尺寸预览（含深色底与 16px 任务栏尺度）</h2>
+      <div class="size-grid" id="sizeGrid"></div>
+    </section>
+
+    <section class="actions">
+      <select id="exportSize">
+        <option value="16">16 × 16</option>
+        <option value="24">24 × 24</option>
+        <option value="32">32 × 32</option>
+        <option value="48">48 × 48</option>
+        <option value="64">64 × 64</option>
+        <option value="128">128 × 128</option>
+        <option value="256">256 × 256</option>
+        <option value="512" selected>512 × 512</option>
+        <option value="1024">1024 × 1024</option>
+      </select>
+      <button class="primary" id="downloadPng">导出 PNG</button>
+      <button id="downloadSvg">导出 SVG</button>
+      <span class="note">批量产物由 <code>scripts/pack/generate-icon.mjs</code> 依据本页渲染生成。</span>
+    </section>
+  </main>
+
+  <script>
+    const COMPACT_BELOW = 33
+    const SYMBOL = document.querySelector('[data-ww-source]').outerHTML
+
+    function iconSvg(size, { compact = false, standalone = false } = {}) {
+      const defs = standalone ? `<defs>${SYMBOL}</defs>` : ''
+      if (!compact) {
+        return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="${size}" height="${size}">
+          ${defs}<use href="#ww-icon" />
+        </svg>`
+      }
+      // 小尺寸：去掉装饰细框与印章内纹，保留印章色块与粗织线
+      return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="${size}" height="${size}">
+        ${defs}
+        <rect x="0" y="0" width="512" height="512" rx="112" fill="#23211d" />
+        <path d="M 72 262 H 440" fill="none" stroke="#b89862" stroke-width="32" stroke-linecap="round" />
+        <path d="M 112 146 L 178 354 L 256 218 L 334 354 L 400 146"
+              fill="none" stroke="#f2efe7" stroke-width="58" stroke-linecap="round" stroke-linejoin="round" />
+        <path d="M 118 262 H 174" fill="none" stroke="#23211d" stroke-width="44" />
+        <path d="M 118 262 H 174" fill="none" stroke="#b89862" stroke-width="32" />
+        <path d="M 250 262 H 304" fill="none" stroke="#23211d" stroke-width="44" />
+        <path d="M 250 262 H 304" fill="none" stroke="#b89862" stroke-width="32" />
+        <rect x="352" y="62" width="80" height="80" rx="8" fill="#c96a56" />
+      </svg>`
+    }
+
+    const params = new URLSearchParams(location.search)
+    const renderSize = Number(params.get('render'))
+    if (renderSize > 0) {
+      document.body.classList.add('render-mode')
+      const compact = params.get('compact') === '1' || renderSize < COMPACT_BELOW
+      document.getElementById('stage').innerHTML = iconSvg(renderSize, { compact })
+    } else {
+      document.querySelectorAll('[data-icon]').forEach((el) => {
+        const size = Number(el.dataset.icon)
+        el.innerHTML = iconSvg(size, { compact: size < COMPACT_BELOW })
+      })
+      const grid = document.getElementById('sizeGrid')
+      const cases = [512, 256, 128, 64, 48, 32, 24, 16]
+      for (const size of cases) {
+        for (const dark of [false, true]) {
+          const cell = document.createElement('div')
+          cell.className = 'size-cell' + (dark ? ' dark' : '')
+          cell.innerHTML = `<div class="frame">${iconSvg(size, { compact: size < COMPACT_BELOW })}</div><label>${size}px${dark ? ' · 深色' : ''}</label>`
+          grid.appendChild(cell)
+        }
+      }
+      document.getElementById('downloadPng').addEventListener('click', () => {
+        const size = Number(document.getElementById('exportSize').value)
+        const svgText = iconSvg(1024, { compact: size < COMPACT_BELOW, standalone: true })
+        const blob = new Blob([svgText], { type: 'image/svg+xml;charset=utf-8' })
+        const url = URL.createObjectURL(blob)
+        const img = new Image()
+        img.onload = () => {
+          const canvas = document.createElement('canvas')
+          canvas.width = canvas.height = size
+          const ctx = canvas.getContext('2d')
+          ctx.drawImage(img, 0, 0, size, size)
+          URL.revokeObjectURL(url)
+          const a = document.createElement('a')
+          a.href = canvas.toDataURL('image/png')
+          a.download = `worldweaver-icon-${size}.png`
+          a.click()
+        }
+        img.src = url
+      })
+      document.getElementById('downloadSvg').addEventListener('click', () => {
+        const blob = new Blob([iconSvg(512, { standalone: true })], { type: 'image/svg+xml;charset=utf-8' })
+        const url = URL.createObjectURL(blob)
+        const a = document.createElement('a')
+        a.href = url
+        a.download = 'worldweaver-icon.svg'
+        a.click()
+        setTimeout(() => URL.revokeObjectURL(url), 1000)
+      })
+    }
+  </script>
+</body>
+</html>

@@ -18,7 +18,7 @@ function fixture(): WorldState {
         id: 'c_1', name: '张三',
         definitionRaw: '张三，男，三十岁，青云宗大弟子，性格沉稳。',
         profile: { gender: '男', age: 30, identity: '青云宗大弟子' },
-        personality: ['沉稳'], goals: [{ text: '精进修为', priority: 1 }],
+        personality: ['沉稳'], mindset: '', goals: [{ text: '精进修为', priority: 1 }],
         abilities: { realmIndex: 0, skills: [] },
         inventoryItemIds: [], relations: {},
         state: { alive: true, tags: [] },
@@ -118,17 +118,18 @@ describe('神谕自然语言识别与权威结算', () => {
     expect(getItem(res.state, state.items[0].id)?.destroyedByEventId).toBe('ev_div_1')
   })
 
-  it('规则类神谕追加带【神谕】前缀的公理；无法识别指令原样拒绝且不改状态', () => {
+  it('规则类神谕追加带【神谕】前缀的公理；任意自由内容同样权威生效且原文留痕', () => {
     const state = fixture()
     const ok = exec(state, '从此此界禁止任何人在青云山斗法')
     expect(ok.ok).toBe(true)
     expect(ok.state.rules.some((r) => r.includes('【神谕】从此此界禁止'))).toBe(true)
-    expect(ok.event?.effects).toEqual([expect.objectContaining({ op: 'add', path: 'rules' })])
+    expect(ok.event?.effects).toContainEqual(expect.objectContaining({ op: 'add', path: 'rules' }))
 
-    const bad = exec(state, '随便说点什么吧', 2)
-    expect(bad.ok).toBe(false)
-    expect(bad.error).toContain('无法将该指令解析')
-    expect(bad.state).toBe(state)
-    expect(bad.event).toBeUndefined()
+    const free = exec(state, '随便说点什么吧', 2)
+    expect(free.ok).toBe(true)
+    expect(free.event?.source).toBe('divine')
+    expect(free.event?.narrative).toContain('随便说点什么吧')
+    expect(free.intent?.interpretation).toContain('随便说点什么吧')
+    expect(free.state.characters).not.toBe(state.characters)
   })
 })
