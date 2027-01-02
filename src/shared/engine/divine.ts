@@ -26,7 +26,8 @@ export interface DivineCtx {
 
 type DivineAction =
   | 'destroy' | 'kill' | 'set_mindset' | 'set_rule' | 'set_realm'
-  | 'create_region' | 'create_item' | 'fact'
+  | 'create_region' | 'create_item' | 'relation' | 'fact'
+type RelationAction = 'meet' | 'bond' | 'avoid'
 
 interface RelativeMention {
   owner: Character
@@ -59,6 +60,8 @@ interface Recognition {
   privateNotes: Record<string, string>
   ruleText?: string
   realmName?: string
+  relationAction?: RelationAction
+  relationPair?: [Character, Character]
   newName?: string
   newCategory?: 'pill' | 'manual' | 'artifact'
 }
@@ -74,6 +77,9 @@ const MINDSET_RE = /(内心|心性|心思|念头|想法|信念|变坏|变好|黑
 const REGION_NOUN = /(?:古城|城池|山脉|山谷|秘境|遗迹|大殿|神殿|山峰|岛屿|大陆|深渊|湖泊|森林|国度|禁地|宗门|山门)/
 const ITEM_NOUN = /(?:神器|灵宝|宝物|丹药|功法|秘籍|长剑|宝刀|法印|宝珠|宝镜|神鼎|神甲|长剑|仙剑|魔刀|印|珠|镜|鼎|卷|书|甲|冠|剑|刀)/
 const CREATE_VERB_RE = /(出现|降临|升起|浮现|矗立|形成|诞生|出世|赐下|赐予|赐|炼制出|凝聚出)/
+const RELATION_MEET_RE = /(初次相识|相识|相遇|结交|结识|牵线|碰面|打交道)/
+const RELATION_BOND_RE = /(情谊加深|关系加深|多往来|常来常往|结为盟友|结盟|亲近|交好|成为挚友|修好|感情更近)/
+const RELATION_AVOID_RE = /(互不往来|保持路人|形同陌路|永不相识|不再相见|断绝来往|刻意避开|不相往来)/
 const RELATIVE_NOUN = '(父亲|爹|母亲|娘|父|母|兄长|哥哥|弟弟|姐姐|妹妹|师尊|师父|妻子|丈夫|儿子|女儿)'
 const RELATIVE_RE = new RegExp(`([\\u4e00-\\u9fa5A-Za-z0-9]{1,6})的${RELATIVE_NOUN}`, 'g')
 
@@ -296,6 +302,52 @@ export function recognizeDivine(text: string, state: WorldState): Recognition {
       interpretation: `神谕改心：${names.join('、')} 的内心想法转为「${moral === 'evil' ? '向恶' : '向善'}」，并写入各自私有记忆，不改变其他角色的认知。`,
       eventTitle: `神谕·${names.join('、')}心念转${moral === 'evil' ? '恶' : '善'}`,
       eventNarrative: `${text}\n\n一念既起，${names.join('、')} 的心性悄然改写；旁人若未被告知，便无从窥见这份 Change。`.replace('Change', '变化')
+    }
+  }
+
+  // 5.5) 关系牵线 / 加深 / 保持路人（在 RULE_RE 之前，避免「从此互不往来」被误判为纯立法）
+  if (characters.length >= 2) {
+    const pair: [Character, Character] = [characters[0], characters[1]]
+    const [a, b] = pair
+    const notes = {
+      ...base.privateNotes,
+      [a.id]: base.privateNotes[a.id] ?? `神谕牵动与${b.name}的缘分：${text.trim()}`,
+      [b.id]: base.privateNotes[b.id] ?? `神谕牵动与${a.name}的缘分：${text.trim()}`
+    }
+    const relBase = {
+      ...base,
+      privateNotes: notes,
+      kind: 'relation' as const,
+      action: 'relation' as const,
+      relationPair: pair,
+      deathCharacters, mindsetCharacters, mindsetText, moral
+    }
+    if (RELATION_AVOID_RE.test(text)) {
+      return {
+        ...relBase,
+        relationAction: 'avoid',
+        interpretation: `神谕疏离：${a.name}与${b.name}从此保持路人，互不相识、不再自然相遇。`,
+        eventTitle: `神谕·${a.name}与${b.name}形同陌路`,
+        eventNarrative: `${text}\n\n自此二人缘分被刻意隔阻断绝，纵然同处一地也多半擦肩而过。`
+      }
+    }
+    if (RELATION_BOND_RE.test(text)) {
+      return {
+        ...relBase,
+        relationAction: 'bond',
+        interpretation: `神谕笃情：${a.name}与${b.name}往来渐密，好感与信任同步加深。`,
+        eventTitle: `神谕·${a.name}与${b.name}情谊渐笃`,
+        eventNarrative: `${text}\n\n二人自此频相往来，情谊在岁月中愈发笃定。`
+      }
+    }
+    if (RELATION_MEET_RE.test(text)) {
+      return {
+        ...relBase,
+        relationAction: 'meet',
+        interpretation: `神谕牵线：${a.name}与${b.name}由此初次相识，结下浅浅缘分，来日深浅仍由演化决定。`,
+        eventTitle: `神谕·${a.name}与${b.name}初次相识`,
+        eventNarrative: `${text}\n\n因这一道机缘，${a.name}与${b.name}互通姓名，故事自此有了交汇的可能。`
+      }
     }
   }
 
@@ -546,6 +598,42 @@ export function buildDivineChanges(
         locationRegionId: state.regions[0]?.id
       }
       changes.push(addChange('items', item, '神谕创造宝物'))
+      break
+    }
+
+    case 'relation': {
+      const pair = rec.relationPair
+      if (pair) {
+        const [a, b] = pair
+        const clamp = (n: number) => Math.max(-100, Math.min(100, n))
+        const relOf = (x: Character, y: Character) => getCharacter(state, x.id)?.relations?.[y.id]
+        const ab = relOf(a, b)
+        const ba = relOf(b, a)
+        let aVal: { affinity: number; trust: number; met?: boolean; label?: string }
+        let bVal: { affinity: number; trust: number; met?: boolean; label?: string }
+        if (rec.relationAction === 'avoid') {
+          aVal = { affinity: Math.min(ab?.affinity ?? 0, -10), trust: Math.min(ab?.trust ?? 0, -8), met: false, label: '路人' }
+          bVal = { affinity: Math.min(ba?.affinity ?? 0, -10), trust: Math.min(ba?.trust ?? 0, -8), met: false, label: '路人' }
+        } else if (rec.relationAction === 'bond') {
+          const aAff = clamp((ab?.affinity ?? 0) + 25)
+          const bAff = clamp((ba?.affinity ?? 0) + 25)
+          aVal = {
+            affinity: aAff, trust: clamp((ab?.trust ?? 0) + 20), met: true,
+            label: aAff >= 60 ? '盟友' : '挚友'
+          }
+          bVal = {
+            affinity: bAff, trust: clamp((ba?.trust ?? 0) + 20), met: true,
+            label: bAff >= 60 ? '盟友' : '挚友'
+          }
+        } else {
+          aVal = { affinity: Math.max(ab?.affinity ?? 0, 4), trust: Math.max(ab?.trust ?? 0, 2), met: true, label: ab?.label ?? '相识' }
+          bVal = { affinity: Math.max(ba?.affinity ?? 0, 4), trust: Math.max(ba?.trust ?? 0, 2), met: true, label: ba?.label ?? '相识' }
+        }
+        changes.push(
+          setChange(`characters.${a.id}.relations.${b.id}`, aVal, '神谕关系结算'),
+          setChange(`characters.${b.id}.relations.${a.id}`, bVal, '神谕关系结算')
+        )
+      }
       break
     }
 

@@ -289,7 +289,7 @@ describe('供应商配置 → IPC → 网关热重载的数据流', () => {
       const afterClear = stub.requests.slice(beforeClear)
       expect(afterClear.length).toBeGreaterThan(0)
       expect(afterClear.every((r) => r.auth === '' && r.url === '/v1/chat/completions')).toBe(true)
-      expect(JSON.parse(afterClear[0].body).max_tokens).toBe(400)
+      expect(JSON.parse(afterClear[0].body).max_tokens).toBe(1200)
       expect((await call(IPC.SETTINGS_GET)).data.temperature).toBe(0.2)
     } finally {
       await closeServer(stub.server)

@@ -72,18 +72,18 @@ function advance(state: WorldState, year: number, seed = 'lineage-seed', events:
 }
 
 describe('血脉与相识关系', () => {
-  it('陌生人默认不相识，显式 met=false 与旧存档兼容，血脉天然可考', () => {
+  it('陌生人默认不相识，相识只认显式 met 标记，血脉天然可考', () => {
     const a = char('c_a', { lineage: { parentIds: [], childIds: ['c_c'], generation: 1 } })
     const b = char('c_b', { lineage: { parentIds: [], childIds: [], generation: 1 } })
     const c = char('c_c', { lineage: { parentIds: ['c_a'], childIds: [], generation: 2 } })
     const d = char('c_d', { relations: { c_b: { affinity: 0, trust: 0, met: false } } })
-    const legacy = char('c_e', { relations: { c_b: { affinity: 12, trust: 4 } } })
+    const explicit = char('c_e', { relations: { c_b: { affinity: 12, trust: 4, met: true } } })
 
     expect(isAcquainted(a, b)).toBe(false)
     expect(isAcquainted(c, a)).toBe(true) // 亲子
     expect(isKin(c, a)).toBe(true)
     expect(isAcquainted(d, b)).toBe(false)
-    expect(isAcquainted(legacy, b)).toBe(true)
+    expect(isAcquainted(explicit, b)).toBe(true)
   })
 
   it('寿元取角色显式设定优先，其次取世界观当前境界寿元', () => {

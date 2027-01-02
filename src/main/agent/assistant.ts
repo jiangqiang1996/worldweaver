@@ -5,7 +5,7 @@
 import { randomBytes } from 'node:crypto'
 import type { WorldDraft } from '../../shared/engine/world-parse'
 import { formatSearchContext, webFetch, webSearch, type WebSearchResult, type WebSearchSource } from './web-search'
-import type { ModelGateway } from './model-gateway'
+import { getGatewayForAgent, type ModelGateway } from './model-gateway'
 import type { PushEvent } from '../simulation/orchestrator'
 import type { SimulationOrchestrator } from '../simulation/orchestrator'
 
@@ -26,6 +26,8 @@ export interface AssistantMessage {
   action?: AssistantAction
   /** 待确认/可继续修改的世界草案（仅全局助手） */
   pendingDraft?: WorldDraft
+  /** 本条助手消息消耗的 token（诊断与上下文用量） */
+  tokens?: number
 }
 
 export interface AssistantSendOptions {
@@ -34,6 +36,10 @@ export interface AssistantSendOptions {
   sessionId?: string
   text: string
   webSearch?: boolean
+  /** 会话级临时模型覆盖（'providerId:modelId'），不影响磁盘默认模型 */
+  modelId?: string | null
+  /** 本轮思考档位（会话临时偏好） */
+  thinkingLevel?: string | null
 }
 
 export interface AssistantSendResult {
@@ -41,6 +47,28 @@ export interface AssistantSendResult {
   userMessage: AssistantMessage
   assistantMessage: AssistantMessage
   aborted?: boolean
+  tokens?: number
+  modelId?: string
+}
+
+export interface AssistantSessionSummary {
+  id: string
+  scope: AssistantScope
+  worldId?: string
+  title: string
+  updatedAt: string
+  messageCount: number
+  modelId: string | null
+  thinkingLevel: string | null
+}
+
+export interface AssistantContextUsage {
+  sessionId: string
+  totalTokens: number
+  lastTokens: number
+  messageCount: number
+  modelId: string | null
+  compressible: boolean
 }
 
 interface AssistantSession {
@@ -50,6 +78,11 @@ interface AssistantSession {
   messages: AssistantMessage[]
   pendingDraft?: WorldDraft
   abortRequested: boolean
+  modelId: string | null
+  thinkingLevel: string | null
+  totalTokens: number
+  lastTokens: number
+  updatedAt: string
 }
 
 export interface AssistantDeps {
@@ -94,46 +127,186 @@ export function isProjectQuestion(text: string): boolean {
 
 /** 主进程助手服务：对话会话、工具调用、流式推送与中止。 */
 export class AssistantService {
-  /** 按作用域键索引，每个作用域仅保留一个活跃会话，避免无限增长与跨世界串扰。 */
-  private sessions = new Map<string, AssistantSession>()
+  /** 按作用域键索引会话集合；每个作用域仅一个活跃会话，避免无限增长与跨世界串扰。 */
+  private sessions = new Map<string, Map<string, AssistantSession>>()
+  private active = new Map<string, string>()
+  private inFlight = new Set<string>()
 
   constructor(private readonly deps: AssistantDeps) {}
 
+  private bucket(key: string): Map<string, AssistantSession> {
+    let map = this.sessions.get(key)
+    if (!map) { map = new Map(); this.sessions.set(key, map) }
+    return map
+  }
+
+  private getActive(key: string): AssistantSession | undefined {
+    const id = this.active.get(key)
+    const map = this.sessions.get(key)
+    return id ? map?.get(id) : undefined
+  }
+
+  private setActive(session: AssistantSession): void {
+    this.bucket(sessionKey(session.scope, session.worldId)).set(session.id, session)
+    this.active.set(sessionKey(session.scope, session.worldId), session.id)
+    this.deps.emit?.({
+      type: 'assistant:sessions', scope: session.scope,
+      ...(session.worldId ? { worldId: session.worldId } : {}),
+      sessionId: session.id
+    })
+  }
+
+  private createSession(scope: AssistantScope, worldId?: string): AssistantSession {
+    return {
+      id: makeId('ses'), scope, worldId, messages: [], abortRequested: false,
+      modelId: null, thinkingLevel: null, totalTokens: 0, lastTokens: 0, updatedAt: new Date().toISOString()
+    }
+  }
+
   private getOrCreateSession(scope: AssistantScope, worldId: string | undefined, sessionId?: string): AssistantSession {
     const key = sessionKey(scope, worldId)
-    const existing = this.sessions.get(key)
-    if (existing && (!sessionId || existing.id === sessionId)) return existing
-    const created: AssistantSession = {
-      id: makeId('ses'), scope, worldId, messages: [], abortRequested: false
+    const map = this.bucket(key)
+    if (sessionId) {
+      const target = map.get(sessionId)
+      if (target) { this.active.set(key, target.id); return target }
     }
-    this.sessions.set(key, created)
+    const existing = this.getActive(key)
+    if (existing && !sessionId) return existing
+    const created = this.createSession(scope, worldId)
+    this.setActive(created)
     return created
   }
 
+  private summary(s: AssistantSession): AssistantSessionSummary {
+    const first = s.messages.find(m => m.role === 'user')?.text ?? ''
+    return {
+      id: s.id, scope: s.scope, ...(s.worldId ? { worldId: s.worldId } : {}),
+      title: first.replace(/\s+/g, ' ').slice(0, 48) || '新会话',
+      updatedAt: s.updatedAt, messageCount: s.messages.length,
+      modelId: s.modelId, thinkingLevel: s.thinkingLevel
+    }
+  }
+
+  listSessions(scope: AssistantScope, worldId?: string): AssistantSessionSummary[] {
+    const key = sessionKey(scope, worldId)
+    return [...(this.sessions.get(key)?.values() ?? [])]
+      .map(s => this.summary(s))
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+  }
+
+  switchSession(scope: AssistantScope, worldId: string | undefined, sessionId: string): { sessionId: string; messages: AssistantMessage[] } {
+    const target = this.bucket(sessionKey(scope, worldId)).get(sessionId)
+    if (!target) throw new Error('会话不存在或已删除')
+    this.active.set(sessionKey(scope, worldId), target.id)
+    this.deps.emit?.({
+      type: 'assistant:sessions', scope, ...(worldId ? { worldId } : {}), sessionId: target.id
+    })
+    return { sessionId: target.id, messages: target.messages.map(m => ({ ...m })) }
+  }
+
+  deleteSession(scope: AssistantScope, worldId: string | undefined, sessionId: string): boolean {
+    const key = sessionKey(scope, worldId)
+    const map = this.bucket(key)
+    if (!map.delete(sessionId)) return false
+    if (this.active.get(key) === sessionId) {
+      const next = [...map.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0]
+      if (next) this.active.set(key, next.id)
+      else {
+        this.active.delete(key)
+        const fresh = this.createSession(scope, worldId)
+        this.setActive(fresh)
+      }
+    }
+    this.deps.emit?.({
+      type: 'assistant:sessions', scope, ...(worldId ? { worldId } : {}), sessionId: this.active.get(key) ?? ''
+    })
+    return true
+  }
+
+  setSessionModel(scope: AssistantScope, worldId: string | undefined, sessionId: string | undefined, modelId: string | null): AssistantSessionSummary {
+    const s = this.getOrCreateSession(scope, worldId, sessionId)
+    s.modelId = modelId
+    this.deps.emit?.({
+      type: 'assistant:usage', scope, ...(worldId ? { worldId } : {}), sessionId: s.id,
+      tokens: s.lastTokens, totalTokens: s.totalTokens, ...(modelId ? { modelId } : {})
+    })
+    return this.summary(s)
+  }
+
+  setSessionThinking(scope: AssistantScope, worldId: string | undefined, sessionId: string | undefined, thinkingLevel: string | null): AssistantSessionSummary {
+    const s = this.getOrCreateSession(scope, worldId, sessionId)
+    s.thinkingLevel = thinkingLevel
+    return this.summary(s)
+  }
+
+  getContextUsage(scope: AssistantScope, worldId?: string, sessionId?: string): AssistantContextUsage {
+    const s = (sessionId ? this.bucket(sessionKey(scope, worldId)).get(sessionId) : this.getActive(sessionKey(scope, worldId)))
+      ?? this.createSession(scope, worldId)
+    return {
+      sessionId: s.id, totalTokens: s.totalTokens, lastTokens: s.lastTokens,
+      messageCount: s.messages.length, modelId: s.modelId,
+      compressible: s.messages.length > 4
+    }
+  }
+
+  /** 删除某条消息（含其后助手回复）；用于消息菜单「删除」 */
+  deleteMessage(scope: AssistantScope, worldId: string | undefined, sessionId: string | undefined, messageId: string): AssistantMessage[] {
+    const s = this.getOrCreateSession(scope, worldId, sessionId)
+    const idx = s.messages.findIndex(m => m.id === messageId)
+    if (idx < 0) return s.messages.map(m => ({ ...m }))
+    s.messages.splice(idx, 1)
+    if (s.messages[idx]?.role === 'assistant') s.messages.splice(idx, 1)
+    s.updatedAt = new Date().toISOString()
+    return s.messages.map(m => ({ ...m }))
+  }
+
+  /** 从指定用户消息处截断会话（重生成 / 分叉基础） */
+  truncateFrom(scope: AssistantScope, worldId: string | undefined, sessionId: string | undefined, messageId: string): AssistantMessage[] {
+    const s = this.getOrCreateSession(scope, worldId, sessionId)
+    const idx = s.messages.findIndex(m => m.id === messageId)
+    if (idx < 0) return s.messages.map(m => ({ ...m }))
+    s.messages = s.messages.slice(0, idx)
+    s.updatedAt = new Date().toISOString()
+    return s.messages.map(m => ({ ...m }))
+  }
+
   getHistory(scope: AssistantScope, worldId?: string, sessionId?: string): AssistantMessage[] {
-    const existing = this.sessions.get(sessionKey(scope, worldId))
-    if (!existing || (sessionId && existing.id !== sessionId)) return []
-    return existing.messages.map((m) => ({ ...m }))
+    const s = sessionId
+      ? this.bucket(sessionKey(scope, worldId)).get(sessionId)
+      : this.getActive(sessionKey(scope, worldId))
+    return s ? s.messages.map(m => ({ ...m })) : []
   }
 
   newSession(scope: AssistantScope, worldId?: string): { sessionId: string; messages: AssistantMessage[] } {
-    const session: AssistantSession = {
-      id: makeId('ses'), scope, worldId, messages: [], abortRequested: false
-    }
-    this.sessions.set(sessionKey(scope, worldId), session)
+    const session = this.createSession(scope, worldId)
+    this.setActive(session)
     return { sessionId: session.id, messages: [] }
   }
 
   /** 仅中止指定作用域的活跃会话，绝不波及其它世界或全局助手。 */
   abort(input: AssistantAbortInput): boolean {
-    const s = this.sessions.get(sessionKey(input.scope, input.worldId))
+    const key = sessionKey(input.scope, input.worldId)
+    const map = this.sessions.get(key)
+    const s = input.sessionId ? map?.get(input.sessionId) : this.getActive(key)
     if (!s || (input.sessionId && s.id !== input.sessionId)) return false
     s.abortRequested = true
     return true
   }
 
+  /** 是否有在途轮次（用于插话/排队判据） */
+  isBusy(scope: AssistantScope, worldId?: string, sessionId?: string): boolean {
+    const key = sessionKey(scope, worldId)
+    const id = sessionId ?? this.active.get(key)
+    return !!id && this.inFlight.has(id)
+  }
+
   private async stream(text: string, session: AssistantSession, messageId: string): Promise<boolean> {
     const step = 24
+    this.deps.emit?.({
+      type: 'assistant:status', scope: session.scope,
+      ...(session.worldId ? { worldId: session.worldId } : {}),
+      sessionId: session.id, state: 'streaming', messageId
+    })
     for (let i = 0; i < text.length; i += step) {
       if (session.abortRequested) return false
       this.deps.emit?.({
@@ -161,34 +334,86 @@ export class AssistantService {
   /** 单次对话轮：记录用户消息 -> 按作用域执行工具/模型 -> 流式回传助手消息。 */
   async send(input: AssistantSendOptions): Promise<AssistantSendResult> {
     const session = this.getOrCreateSession(input.scope, input.worldId, input.sessionId)
+    if (this.inFlight.has(session.id)) throw new Error('当前会话已有生成中的轮次，请选择插话或排队发送')
+    this.inFlight.add(session.id)
     session.abortRequested = false
-    const raw = input.text.trim()
-    if (!raw) throw new Error('对话内容不能为空')
-    const userMsg = message('user', raw)
-    session.messages.push(userMsg)
+    if (input.modelId !== undefined) session.modelId = input.modelId
+    if (input.thinkingLevel !== undefined) session.thinkingLevel = input.thinkingLevel
+    const agentId = input.scope === 'project' ? 'oracle' : 'assistant'
+    let ctx: Awaited<ReturnType<typeof getGatewayForAgent>> | undefined
+    this.deps.emit?.({
+      type: 'assistant:status', scope: session.scope,
+      ...(session.worldId ? { worldId: session.worldId } : {}),
+      sessionId: session.id, state: 'sending'
+    })
+    try {
+      ctx = await getGatewayForAgent(agentId, session.modelId)
+      const extra = {
+        temperature: ctx.temperature,
+        ...(ctx.thinkingLevel ? { thinkingLevel: ctx.thinkingLevel } : {})
+      }
+      const raw = input.text.trim()
+      if (!raw) throw new Error('对话内容不能为空')
+      const userMsg = message('user', raw)
+      session.messages.push(userMsg)
 
-    let reply: AssistantMessage
-    if (input.scope === 'project') {
-      reply = await this.handleProject(session, raw, input.webSearch === true)
-    } else {
-      reply = await this.handleGlobal(session, raw, input.webSearch === true)
-    }
-    // 世界创建完成后清理待确认草案，避免与新世界状态混淆
-    if (reply.action?.kind === 'world_created') session.pendingDraft = undefined
-    session.messages.push(reply)
-    if (session.messages.length > MAX_HISTORY) {
-      session.messages.splice(0, session.messages.length - MAX_HISTORY)
-    }
-    const completed = await this.stream(reply.text, session, reply.id)
-    return {
-      sessionId: session.id, userMessage: userMsg, assistantMessage: reply,
-      aborted: completed ? undefined : true
+      let reply: AssistantMessage
+      if (input.scope === 'project') {
+        reply = await this.handleProject(session, raw, input.webSearch === true, ctx.gateway, extra)
+      } else {
+        reply = await this.handleGlobal(session, raw, input.webSearch === true, ctx.gateway, extra)
+      }
+      // 世界创建完成后清理待确认草案，避免与新世界状态混淆
+      if (reply.action?.kind === 'world_created') session.pendingDraft = undefined
+      session.messages.push(reply)
+      if (session.messages.length > MAX_HISTORY) {
+        session.messages.splice(0, session.messages.length - MAX_HISTORY)
+      }
+      session.updatedAt = new Date().toISOString()
+      const completed = await this.stream(reply.text, session, reply.id)
+      session.lastTokens = reply.tokens ?? 0
+      session.totalTokens += session.lastTokens
+      this.deps.emit?.({
+        type: 'assistant:usage', scope: session.scope,
+        ...(session.worldId ? { worldId: session.worldId } : {}),
+        sessionId: session.id, tokens: session.lastTokens, totalTokens: session.totalTokens,
+        modelId: ctx.modelId || undefined
+      })
+      if (!completed) {
+        this.deps.emit?.({
+          type: 'assistant:status', scope: session.scope,
+          ...(session.worldId ? { worldId: session.worldId } : {}),
+          sessionId: session.id, state: 'aborted', messageId: reply.id
+        })
+      }
+      return {
+        sessionId: session.id, userMessage: userMsg, assistantMessage: reply,
+        aborted: completed ? undefined : true,
+        tokens: session.lastTokens, modelId: ctx.modelId || undefined
+      }
+    } catch (err) {
+      this.deps.emit?.({
+        type: 'assistant:status', scope: session.scope,
+        ...(session.worldId ? { worldId: session.worldId } : {}),
+        sessionId: session.id, state: 'error'
+      })
+      throw err
+    } finally {
+      this.inFlight.delete(session.id)
+      if (ctx?.owned) {
+        try { await ctx.gateway.dispose() } catch (err) {
+          console.warn('[assistant] 释放会话专属网关失败:', err instanceof Error ? err.message : String(err))
+        }
+      }
     }
   }
 
   // ==================== 全局助手：对话创建项目 / 联网 / 问答 ====================
 
-  private async handleGlobal(session: AssistantSession, raw: string, forceSearch: boolean): Promise<AssistantMessage> {
+  private async handleGlobal(
+    session: AssistantSession, raw: string, forceSearch: boolean,
+    overrideGateway?: ModelGateway | null, extra: { temperature?: number; thinkingLevel?: string } = {}
+  ): Promise<AssistantMessage> {
     const slashSearch = /^\/search\s+(.+)$/i.exec(raw)
     const query = slashSearch?.[1]?.trim() ?? raw
     const wantSearch = forceSearch || !!slashSearch || SEARCH_RE.test(raw)
@@ -245,7 +470,7 @@ export class AssistantService {
     }
 
     // 通用问答 / 联网检索答复
-    const gw = this.deps.gateway()
+    const gw = overrideGateway ?? this.deps.gateway()
     if (gw) {
       const prompt = [
         '你是「世界织者 WorldWeaver」的全局助手，帮助用户构思世界观、角色与故事，也能联网检索资料。',
@@ -253,9 +478,15 @@ export class AssistantService {
         ...(searchContext ? [`联网检索结果：\n${searchContext}`] : []),
         `用户：${raw}`
       ].join('\n')
-      const out = await gw.complete(prompt, { system: '你是严谨、克制的创作助手。', maxTokens: 700, temperature: 0.6, timeoutMs: 35_000 })
+      const out = await gw.complete(prompt, {
+        system: '你是严谨、克制的创作助手。', maxTokens: 700,
+        temperature: extra.temperature ?? 0.6, timeoutMs: 35_000
+      })
       if (out?.text?.trim()) {
-        return message('assistant', out.text.trim(), searchResult ? { sources: searchResult.sources } : {})
+        return message('assistant', out.text.trim(), {
+          ...(searchResult ? { sources: searchResult.sources } : {}),
+          ...(out.tokens ? { tokens: out.tokens } : {})
+        })
       }
     }
     const offline = searchResult
@@ -276,7 +507,10 @@ export class AssistantService {
 
   // ==================== 项目级助手（神谕）：权威指令 + 问答 + 联网 ====================
 
-  private async handleProject(session: AssistantSession, raw: string, forceSearch: boolean): Promise<AssistantMessage> {
+  private async handleProject(
+    session: AssistantSession, raw: string, forceSearch: boolean,
+    overrideGateway?: ModelGateway | null, extra: { temperature?: number; thinkingLevel?: string } = {}
+  ): Promise<AssistantMessage> {
     const worldId = session.worldId
     if (!worldId) throw new Error('项目级助手需要绑定世界 ID')
     const slashSearch = /^\/search\s+(.+)$/i.exec(raw)
@@ -293,7 +527,7 @@ export class AssistantService {
     const isQuestion = !!slashSearch || isProjectQuestion(raw)
     if (isQuestion) {
       const bundle = await this.deps.orchestra.loadWorld(worldId)
-      const gw = this.deps.gateway()
+      const gw = overrideGateway ?? this.deps.gateway()
       if (gw) {
         const prompt = [
           `你是世界「${bundle.project.name}」（第 ${bundle.project.frontier} 年）的项目级助手兼神谕代理。`,
@@ -303,8 +537,13 @@ export class AssistantService {
           ...(searchContext ? [`联网资料：\n${searchContext}`] : []),
           `请简洁回答，不得编造世界中不存在的事实或来源。用户：${raw}`
         ].join('\n')
-        const out = await gw.complete(prompt, { maxTokens: 600, temperature: 0.5, timeoutMs: 30_000 })
-        if (out?.text?.trim()) return message('assistant', out.text.trim(), searchResult ? { sources: searchResult.sources } : {})
+        const out = await gw.complete(prompt, {
+          maxTokens: 600, temperature: extra.temperature ?? 0.5, timeoutMs: 30_000
+        })
+        if (out?.text?.trim()) return message('assistant', out.text.trim(), {
+          ...(searchResult ? { sources: searchResult.sources } : {}),
+          ...(out.tokens ? { tokens: out.tokens } : {})
+        })
       }
       const fallback = searchResult
         ? (searchResult.sources.length

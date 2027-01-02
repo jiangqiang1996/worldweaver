@@ -96,6 +96,7 @@
                 </n-button>
               </div>
             </template>
+            <BindingPanel />
           </SettingsSection>
 
           <!-- 开放 HTTP MCP 服务 -->
@@ -206,6 +207,7 @@
       v-model:show="providerFormShow"
       :provider="editingProvider"
       :configured-ids="providers.map(p => p.id)"
+      :catalog-options="store.providerState?.catalogOptions ?? []"
       :submitting="savingProvider"
       :error="providerFormError"
       @save="saveProvider"
@@ -229,6 +231,7 @@ import SettingsSection from '../components/settings/SettingsSection.vue'
 import ProviderCard from '../components/settings/ProviderCard.vue'
 import ProviderFormDialog from '../components/settings/ProviderFormDialog.vue'
 import ModelDialog from '../components/settings/ModelDialog.vue'
+import BindingPanel from '../components/settings/BindingPanel.vue'
 import {
   modelRef, PROVIDER_CATALOG, type ProviderInput, type ProviderModel,
   type PublicProviderConfig

@@ -35,7 +35,7 @@ export function relationsList(char: Character | undefined): RelationEntry[] {
     affinity: v?.affinity ?? 0,
     trust: v?.trust ?? 0,
     label: v?.label,
-    met: v?.met
+    met: v?.met ?? false
   }))
 }
 

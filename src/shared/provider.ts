@@ -23,6 +23,14 @@ export interface ProviderModel {
   id: string
   /** 展示名，缺省等同 id */
   name?: string
+  /** 渲染端展示名（优先于 name） */
+  label?: string
+  /** 模型级线协议覆盖（同供应商多协议） */
+  api?: ProviderApi
+  /** 手写思考档位表（档位 → wire 拼写，仅 off 允许 null） */
+  reasoningEfforts?: Record<string, string | null>
+  /** 模型级 pi-ai compat（thinkingFormat 等 wire 开关） */
+  compat?: Record<string, unknown>
   contextWindow?: number
   maxTokens?: number
 }
@@ -38,11 +46,31 @@ export interface ProviderConfig {
   models: ProviderModel[]
   /** 自定义请求头（如 Azure api-version、OpenCode 会话头） */
   headers?: Record<string, string>
+  /** 模型容量覆盖（按模型 ID 覆盖 contextWindow / maxTokens） */
+  modelOverrides?: Record<string, { contextWindow?: number; maxTokens?: number }>
+  /** 供应商级 pi-ai compat */
+  compat?: Record<string, unknown>
+  /** 目录条目的附加环境值（如 CLOUDFLARE_ACCOUNT_ID），按环境名解析，非密钥 */
+  env?: Record<string, string>
   /** 是否来自官方目录（仅用于 UI 徽标，不影响路由） */
   catalog?: boolean
+  keyOptional?: boolean
+  keySupported?: boolean
+  oauthSupported?: boolean
+  requiresBaseUrl?: boolean
 }
 
 export type PublicProviderConfig = Omit<ProviderConfig, 'apiKey'> & { hasApiKey: boolean }
+
+export interface CatalogModelInfo {
+  id: string
+  name: string
+  api: ProviderApi
+  reasoning: boolean
+  contextWindow: number
+  maxTokens: number
+  reasoningEfforts?: Record<string, string | null>
+}
 
 export interface CatalogProvider {
   id: string
@@ -53,8 +81,71 @@ export interface CatalogProvider {
   keyOptional?: boolean
   /** 常用模型预设（用户仍可自由增删或远程发现） */
   models: string[]
+  /** pi-ai 目录模型全量元数据（只读目录，含能力徽标） */
+  modelInfos?: readonly CatalogModelInfo[]
+  keySupported?: boolean
+  oauthSupported?: boolean
+  requiresBaseUrl?: boolean
+  envFields?: readonly CatalogEnvField[]
   helpUrl?: string
   note?: string
+}
+
+export interface CatalogEnvField {
+  name: string
+  label: string
+  placeholder?: string
+}
+
+/** 官方目录条目的设置页展示形态（对齐 ink-mind CatalogProviderOption） */
+export interface CatalogProviderOption {
+  id: string
+  name: string
+  baseUrl?: string
+  api?: string
+  modelCount: number
+  keyOptional: boolean
+  keySupported: boolean
+  oauthSupported: boolean
+  requiresBaseUrl: boolean
+  envFields: readonly CatalogEnvField[]
+  helpUrl?: string
+  configured: boolean
+}
+
+/** 按代理（助手 / 角色）绑定模型与偏好（对齐 ink-mind model-bindings.json） */
+export interface ModelBindingEntry {
+  agentId: string
+  modelId: string | null
+  thinkingLevel?: string
+  temperature?: number
+}
+
+export interface ModelBindingsState {
+  defaultModelId: string | null
+  defaultThinkingLevel?: string
+  bindings: ModelBindingEntry[]
+}
+
+export interface ModelBindingsPatch {
+  defaultModelId?: string | null
+  defaultThinkingLevel?: string
+  bindings?: Array<{ agentId: string; modelId: string | null; thinkingLevel?: string; temperature?: number | null }>
+}
+
+/** 设置页供应商表单载荷（对齐 ink-mind ProviderFormData） */
+export interface ProviderFormData {
+  id?: string
+  name: string
+  apiKey?: string
+  baseURL?: string
+  api?: ProviderApi
+  enabled?: boolean
+  catalog?: boolean
+  env?: Record<string, string>
+  headers?: Record<string, string>
+  modelOverrides?: Record<string, { contextWindow?: number; maxTokens?: number }>
+  compat?: Record<string, unknown>
 }
 
 /** 官方常用供应商目录：仅提供快捷预设，任意自定义 OpenAI 兼容端点均可手工添加。 */
@@ -188,74 +279,24 @@ export function modelListEndpointPlan(baseURL: string, api: ProviderApi): { urls
   return { urls: dedupe([`${base}/models`]), listKey: 'data' }
 }
 
-// ---------- 模型发现归一（兼容 OpenAI / Google / OpenRouter / Ollama 等） ----------
-const CONTEXT_PATHS = [
-  ['context_window'], ['context_length'], ['max_input_tokens'], ['max_model_len'], ['n_ctx'],
-  ['context_size'], ['inputTokenLimit'], ['top_provider', 'context_length'], ['limits', 'context_length']
-]
-const MAX_TOKENS_PATHS = [
-  ['max_output_tokens'], ['max_completion_tokens'], ['max_tokens'], ['outputTokenLimit'],
-  ['top_provider', 'max_completion_tokens'], ['limits', 'max_output_tokens']
-]
-
-type RecordLike = Record<string, unknown>
-const asRecord = (v: unknown): RecordLike | null => (v && typeof v === 'object' && !Array.isArray(v) ? v as RecordLike : null)
-const nonEmpty = (v: unknown): string | undefined => (typeof v === 'string' && v.trim() ? v.trim() : undefined)
-const positiveInt = (v: unknown): number | undefined => (typeof v === 'number' && Number.isInteger(v) && v > 0 ? v : undefined)
-function readPath(rec: RecordLike, path: readonly string[]): unknown {
-  let cur: unknown = rec
-  for (const key of path) {
-    const step = asRecord(cur)
-    if (!step) return undefined
-    cur = step[key]
-  }
-  return cur
-}
-function firstInt(rec: RecordLike, paths: ReadonlyArray<readonly string[]>): number | undefined {
-  for (const path of paths) {
-    const v = positiveInt(readPath(rec, path))
-    if (v !== undefined) return v
-  }
-  return undefined
-}
-
-/** 归一单条 /models 清单元素；无法提取 id 时返回 null。 */
-export function normalizeDiscoveredModel(entry: unknown, listKey: 'data' | 'models'): ProviderModel | null {
-  const rec = asRecord(entry)
-  if (!rec) return null
-  const rawName = typeof rec.name === 'string' ? rec.name : ''
-  const googleId = listKey === 'models' && rawName.startsWith('models/') ? rawName.slice('models/'.length) : ''
-  const ollamaId = listKey === 'models' && !googleId ? nonEmpty(rec.name) : undefined
-  const id = (googleId || nonEmpty(rec.id) || ollamaId || '').trim()
-  if (!id) return null
-  const name = nonEmpty(rec.display_name) ?? nonEmpty(rec.displayName)
-    ?? (googleId || ollamaId ? undefined : nonEmpty(rec.name)) ?? nonEmpty(rec.label) ?? id
-  const contextWindow = firstInt(rec, CONTEXT_PATHS)
-  const maxTokens = firstInt(rec, MAX_TOKENS_PATHS)
-  return { id, name, ...(contextWindow ? { contextWindow } : {}), ...(maxTokens ? { maxTokens } : {}) }
-}
-
-/** 解析 /models 响应体为去重后的模型数组（兼容数组顶层、data/models 与 Ollama 的 { models }）。 */
-export function parseDiscoveredModels(body: unknown, listKey: 'data' | 'models' = 'data'): ProviderModel[] {
-  const root = asRecord(body)
-  const key = root && !Array.isArray(root[listKey]) && Array.isArray(root.models) ? 'models' : listKey
-  const rawItems = Array.isArray(body) ? body : root?.[key]
-  const items: unknown[] = Array.isArray(rawItems) ? rawItems : []
-  const seen = new Set<string>()
-  const out: ProviderModel[] = []
-  for (const item of items) {
-    const model = normalizeDiscoveredModel(item, key)
-    if (!model || seen.has(model.id)) continue
-    seen.add(model.id)
-    out.push(model)
-  }
-  return out
-}
-
 // ---------- 表单校验 ----------
+const ReasoningEffortsSchema = z.record(
+  z.string(),
+  z.union([z.string().trim().min(1), z.null()])
+).refine((v) => {
+  const allowed = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
+  const entries = Object.entries(v)
+  if (entries.some(([k, val]) => !allowed.has(k) || (val === null && k !== 'off'))) return false
+  return entries.length === 0 || entries.some(([k]) => k !== 'off')
+}, '思考档位表不合法（限 pi-ai 七档，非 off 档须填 wire 值且至少含一个非 off 档）')
+
 export const ProviderModelInputSchema = z.object({
   id: z.string().trim().min(1, '模型 ID 不能为空').max(200),
   name: z.string().trim().max(200).optional(),
+  label: z.string().trim().max(200).optional(),
+  api: z.enum(PROVIDER_APIS).optional(),
+  reasoningEfforts: ReasoningEffortsSchema.optional(),
+  compat: z.record(z.string(), z.unknown()).optional(),
   contextWindow: z.number().int().positive().optional(),
   maxTokens: z.number().int().positive().optional()
 })
@@ -272,26 +313,19 @@ export const ProviderInputSchema = z.object({
   enabled: z.boolean().default(true),
   models: z.array(ProviderModelInputSchema).max(500).default([]),
   headers: z.record(z.string().trim().min(1), z.string()).optional(),
-  catalog: z.boolean().optional()
+  modelOverrides: z.record(z.string().trim().min(1), z.object({
+    contextWindow: z.number().int().positive().optional(),
+    maxTokens: z.number().int().positive().optional()
+  })).optional(),
+  compat: z.record(z.string(), z.unknown()).optional(),
+  env: z.record(z.string().trim().min(1), z.string()).optional(),
+  catalog: z.boolean().optional(),
+  keyOptional: z.boolean().optional(),
+  keySupported: z.boolean().optional(),
+  oauthSupported: z.boolean().optional(),
+  requiresBaseUrl: z.boolean().optional()
 })
 export type ProviderInput = z.infer<typeof ProviderInputSchema>
-
-export const ProviderSettingsSnapshot = z.object({
-  providers: z.array(z.object({
-    id: z.string().min(1),
-    name: z.string().min(1),
-    api: z.enum(PROVIDER_APIS).default('openai-completions'),
-    baseURL: z.string().min(1),
-    apiKeyCipher: z.string().optional(),
-    enabled: z.boolean().default(true),
-    models: z.array(ProviderModelInputSchema).default([]),
-    headers: z.record(z.string(), z.string()).optional(),
-    catalog: z.boolean().optional()
-  })).default([]),
-  defaultModelId: z.string().nullable().optional(),
-  temperature: z.number().min(0).max(2).optional(),
-  maxTokens: z.number().int().min(64).optional()
-})
 
 /** 仅本机回环端点允许免密匿名访问。 */
 export function isLoopbackEndpoint(baseURL: string): boolean {

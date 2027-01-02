@@ -18,10 +18,12 @@ import { getPublicModelSettings, getGateway, refreshGateway, testModelConnection
 import {
   readStoredSettings, writeStoredSettings, applyProviderUpsert, applyProviderDelete,
   applyProviderEnable, applyDefaultModel, applyGenerationDefaults, toProviderState,
-  toModelSettings, toProvider, discoverModelsForProvider
+  toModelSettings, toProvider, discoverModelsForProvider, readBindings, writeBindings,
+  applyBindingsPatch, resolveAgentBinding
 } from '../agent/provider-store'
+import { toCatalogOptions } from '../agent/provider-catalog'
 import { modelRef } from '../../shared/provider'
-import type { ProviderInput } from '../../shared/provider'
+import type { ModelBindingsPatch, ProviderInput } from '../../shared/provider'
 import { AssistantService } from '../agent/assistant'
 import { webFetch, webSearch } from '../agent/web-search'
 import { McpHttpServer } from '../mcp/server'
@@ -108,6 +110,7 @@ export class IpcController {
     handle(IPC.MODEL_TEST, async (payload?: { providerId?: string; modelId?: string }) => {
       if (!payload?.providerId && !payload?.modelId) {
         await refreshGateway()
+        await this.orchestra?.invalidateCharacterAgents()
         return getGateway().testConnection()
       }
       const stored = await readStoredSettings()
@@ -118,22 +121,59 @@ export class IpcController {
       return testModelConnection(toModelSettings({ ...stored, defaultModelId: modelRef(provider.id, modelId) }))
     })
 
-    const providerState = async () => toProviderState(await readStoredSettings(), await getPublicModelSettings())
+    const providerState = async () => {
+      const [stored, bindings] = await Promise.all([readStoredSettings(), readBindings()])
+      return toProviderState(stored, await getPublicModelSettings(), bindings)
+    }
     handle(IPC.PROVIDERS_GET, providerState)
+    handle(IPC.PROVIDERS_CATALOG, async () => {
+      const stored = await readStoredSettings()
+      return toCatalogOptions(new Set(stored.providers.map(p => p.id)))
+    })
     handle(IPC.PROVIDER_SAVE, async (payload: ProviderInput) => {
-      const next = await writeStoredSettings(applyProviderUpsert(await readStoredSettings(), payload))
+      const [stored, bindings] = await Promise.all([readStoredSettings(), readBindings()])
+      // 悬空绑定随模型增删清洗，避免 BINDINGS 保存时整笔拒绝
+      const next = await writeStoredSettings(applyProviderUpsert(stored, payload))
+      const validRefs = new Set(next.providers.flatMap(p => p.models.map(m => modelRef(p.id, m.id))))
+      const cleaned = {
+        ...bindings,
+        defaultModelId: bindings.defaultModelId && validRefs.has(bindings.defaultModelId) ? bindings.defaultModelId : null,
+        bindings: bindings.bindings.filter(b => b.modelId === null || validRefs.has(b.modelId))
+      }
+      if (cleaned.bindings.length !== bindings.bindings.length || cleaned.defaultModelId !== bindings.defaultModelId) {
+        await writeBindings(cleaned)
+      }
       await refreshGateway()
-      return toProviderState(next, await getPublicModelSettings())
+      await this.orchestra?.invalidateCharacterAgents()
+      return toProviderState(next, await getPublicModelSettings(), cleaned)
     })
     handle(IPC.PROVIDER_DELETE, async (payload: { id: string }) => {
-      const next = await writeStoredSettings(applyProviderDelete(await readStoredSettings(), payload?.id))
+      const [stored, bindings] = await Promise.all([readStoredSettings(), readBindings()])
+      const next = await writeStoredSettings(applyProviderDelete(stored, payload?.id))
+      const validRefs = new Set(next.providers.flatMap(p => p.models.map(m => modelRef(p.id, m.id))))
+      const cleaned = {
+        ...bindings,
+        defaultModelId: bindings.defaultModelId && validRefs.has(bindings.defaultModelId) ? bindings.defaultModelId : null,
+        bindings: bindings.bindings.filter(b => b.modelId === null || validRefs.has(b.modelId))
+      }
+      await writeBindings(cleaned)
       await refreshGateway()
-      return toProviderState(next, await getPublicModelSettings())
+      await this.orchestra?.invalidateCharacterAgents()
+      return toProviderState(next, await getPublicModelSettings(), cleaned)
     })
     handle(IPC.PROVIDER_ENABLE, async (payload: { id: string; enabled: boolean }) => {
-      const next = await writeStoredSettings(applyProviderEnable(await readStoredSettings(), payload?.id, payload?.enabled !== false))
+      const [stored, bindings] = await Promise.all([readStoredSettings(), readBindings()])
+      const next = await writeStoredSettings(applyProviderEnable(stored, payload?.id, payload?.enabled !== false))
+      const validRefs = new Set(next.providers.filter(p => p.enabled).flatMap(p => p.models.map(m => modelRef(p.id, m.id))))
+      const cleaned = {
+        ...bindings,
+        defaultModelId: bindings.defaultModelId && validRefs.has(bindings.defaultModelId) ? bindings.defaultModelId : null,
+        bindings: bindings.bindings.filter(b => b.modelId === null || validRefs.has(b.modelId))
+      }
+      await writeBindings(cleaned)
       await refreshGateway()
-      return toProviderState(next, await getPublicModelSettings())
+      await this.orchestra?.invalidateCharacterAgents()
+      return toProviderState(next, await getPublicModelSettings(), cleaned)
     })
     handle(IPC.MODELS_DISCOVER, async (payload: { providerId: string }) => {
       const stored = await readStoredSettings()
@@ -141,15 +181,44 @@ export class IpcController {
       if (!provider) throw new Error('供应商不存在')
       return discoverModelsForProvider(toProvider(provider))
     })
+    handle(IPC.MODELS_LIST, async () => {
+      const [stored, bindings] = await Promise.all([readStoredSettings(), readBindings()])
+      const eff = resolveAgentBinding(stored, bindings, 'assistant')
+      return stored.providers.flatMap(p => p.enabled ? p.models.map(m => ({
+        value: modelRef(p.id, m.id),
+        label: `${p.name} / ${m.label || m.name || m.id}`,
+        providerId: p.id,
+        modelId: m.id,
+        api: m.api ?? p.api,
+        ...(m.reasoningEfforts ? { reasoningEfforts: m.reasoningEfforts } : {}),
+        catalog: p.catalog === true
+      })) : []).sort((a, b) => (a.value === eff?.modelId ? -1 : b.value === eff?.modelId ? 1 : 0))
+    })
     handle(IPC.DEFAULT_MODEL_SET, async (payload: { defaultModelId: string | null }) => {
-      const next = await writeStoredSettings(applyDefaultModel(await readStoredSettings(), payload?.defaultModelId ?? null))
+      const [stored, bindings] = await Promise.all([readStoredSettings(), readBindings()])
+      const next = await writeStoredSettings(applyDefaultModel(stored, payload?.defaultModelId ?? null))
       await refreshGateway()
-      return toProviderState(next, await getPublicModelSettings())
+      await this.orchestra?.invalidateCharacterAgents()
+      return toProviderState(next, await getPublicModelSettings(), bindings)
     })
     handle(IPC.GENERATION_DEFAULTS_SET, async (payload: { temperature?: number; maxTokens?: number }) => {
-      const next = await writeStoredSettings(applyGenerationDefaults(await readStoredSettings(), payload ?? {}))
+      const [stored, bindings] = await Promise.all([readStoredSettings(), readBindings()])
+      const next = await writeStoredSettings(applyGenerationDefaults(stored, payload ?? {}))
       await refreshGateway()
-      return toProviderState(next, await getPublicModelSettings())
+      await this.orchestra?.invalidateCharacterAgents()
+      return toProviderState(next, await getPublicModelSettings(), bindings)
+    })
+    handle(IPC.BINDINGS_GET, () => readBindings())
+    handle(IPC.BINDINGS_SAVE, async (payload: ModelBindingsPatch) => {
+      const [stored, current] = await Promise.all([readStoredSettings(), readBindings()])
+      const next = await writeBindings(applyBindingsPatch(current, payload ?? {}, stored))
+      const eff = resolveAgentBinding(stored, next, 'assistant')
+      if (eff && (stored.defaultModelId !== eff.modelId)) {
+        await writeStoredSettings(applyDefaultModel(stored, eff.modelId))
+      }
+      await refreshGateway()
+      await this.orchestra?.invalidateCharacterAgents()
+      return next
     })
 
     handle(IPC.WORLDS_LIST, () => this.orchestra.listWorlds())
@@ -187,6 +256,21 @@ export class IpcController {
       search: await webSearch(payload?.query ?? ''),
       ...(payload?.fetchUrl ? { page: await webFetch(payload.fetchUrl) } : {})
     }))
+    handle(IPC.ASSISTANT_SESSIONS, (payload: AssistantSessionPayload) => this.ai.listSessions(payload.scope, payload.worldId))
+    handle(IPC.ASSISTANT_SESSION_SWITCH, (payload: AssistantSessionPayload & { sessionId: string }) =>
+      this.ai.switchSession(payload.scope, payload.worldId, payload.sessionId))
+    handle(IPC.ASSISTANT_SESSION_DELETE, (payload: AssistantSessionPayload & { sessionId: string }) =>
+      this.ai.deleteSession(payload.scope, payload.worldId, payload.sessionId))
+    handle(IPC.ASSISTANT_SESSION_MODEL, (payload: AssistantSessionPayload & { modelId: string | null }) =>
+      this.ai.setSessionModel(payload.scope, payload.worldId, payload.sessionId, payload.modelId))
+    handle(IPC.ASSISTANT_SESSION_THINKING, (payload: AssistantSessionPayload & { thinkingLevel: string | null }) =>
+      this.ai.setSessionThinking(payload.scope, payload.worldId, payload.sessionId, payload.thinkingLevel))
+    handle(IPC.ASSISTANT_CONTEXT, (payload: AssistantSessionPayload) =>
+      this.ai.getContextUsage(payload.scope, payload.worldId, payload.sessionId))
+    handle(IPC.ASSISTANT_MESSAGE_DELETE, (payload: AssistantSessionPayload & { messageId: string }) =>
+      this.ai.deleteMessage(payload.scope, payload.worldId, payload.sessionId, payload.messageId))
+    handle(IPC.ASSISTANT_MESSAGE_TRUNCATE, (payload: AssistantSessionPayload & { messageId: string }) =>
+      this.ai.truncateFrom(payload.scope, payload.worldId, payload.sessionId, payload.messageId))
     handle(IPC.LIVE_START, (payload: LiveStartPayload) => this.orchestra.startLive(payload.worldId, payload.speed))
     handle(IPC.LIVE_PAUSE, (payload: WorldIdPayload) => this.orchestra.pauseLive(payload.worldId))
     handle(IPC.LIVE_SPEED, (payload: LiveSpeedPayload) => this.orchestra.setLiveSpeed(payload.worldId, payload.speed))

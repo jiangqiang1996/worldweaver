@@ -6,12 +6,16 @@ export const IPC = {
   SETTINGS_GET: 'ww:settings:get',
   MODEL_TEST: 'ww:model:test',
   PROVIDERS_GET: 'ww:providers:get',
+  PROVIDERS_CATALOG: 'ww:providers:catalog',
   PROVIDER_SAVE: 'ww:providers:save',
   PROVIDER_DELETE: 'ww:providers:delete',
   PROVIDER_ENABLE: 'ww:providers:enable',
   MODELS_DISCOVER: 'ww:models:discover',
+  MODELS_LIST: 'ww:models:list',
   DEFAULT_MODEL_SET: 'ww:models:default-set',
   GENERATION_DEFAULTS_SET: 'ww:models:defaults-set',
+  BINDINGS_GET: 'ww:bindings:get',
+  BINDINGS_SAVE: 'ww:bindings:save',
   WORLDS_LIST: 'ww:worlds:list',
   WORLDS_CREATE: 'ww:worlds:create',
   WORLDS_GET: 'ww:worlds:get',
@@ -39,6 +43,14 @@ export const IPC = {
   ASSISTANT_HISTORY: 'ww:assistant:history',
   ASSISTANT_NEW_SESSION: 'ww:assistant:new-session',
   ASSISTANT_WEB_SEARCH: 'ww:assistant:web-search',
+  ASSISTANT_SESSIONS: 'ww:assistant:sessions',
+  ASSISTANT_SESSION_SWITCH: 'ww:assistant:session:switch',
+  ASSISTANT_SESSION_DELETE: 'ww:assistant:session:delete',
+  ASSISTANT_SESSION_MODEL: 'ww:assistant:session:model',
+  ASSISTANT_SESSION_THINKING: 'ww:assistant:session:thinking',
+  ASSISTANT_CONTEXT: 'ww:assistant:context',
+  ASSISTANT_MESSAGE_DELETE: 'ww:assistant:message:delete',
+  ASSISTANT_MESSAGE_TRUNCATE: 'ww:assistant:message:truncate',
   LIVE_START: 'ww:live:start',
   LIVE_PAUSE: 'ww:live:pause',
   LIVE_SPEED: 'ww:live:speed',
@@ -49,8 +61,6 @@ export const IPC = {
   TITLEBAR_SET_OVERLAY: 'ww:titlebar:set-overlay',
   PUSH: 'ww:push'
 } as const
-
-export type IpcChannel = (typeof IPC)[keyof typeof IPC]
 
 /** 渲染层 -> 主进程的请求载荷（统一单对象，与 preload/api.d.ts 对齐）。 */
 export interface WorldIdPayload {

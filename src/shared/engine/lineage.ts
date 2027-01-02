@@ -7,14 +7,11 @@ import type { IdGenerator } from '../ids'
 import { addChange, setChange } from './reducer'
 import { getCharacter, getPowerSystem, realmRank } from './selectors'
 
-/** 旧存档中的关系记录没有 met 字段：存在有效关系值即视为已相识。 */
+/** 是否已实际相识：血脉天然相认，其余以显式 met 标记为准。 */
 export function isAcquainted(a: Character | undefined, b: Character | undefined): boolean {
   if (!a || !b || a.id === b.id) return false
   if (isKin(a, b)) return true
-  const rel = a.relations?.[b.id]
-  if (!rel) return false
-  if (typeof rel.met === 'boolean') return rel.met
-  return rel.affinity !== 0 || rel.trust !== 0 || rel.label !== undefined
+  return a.relations?.[b.id]?.met === true
 }
 
 /** 直系或同父母的手足关系（血脉天然可考，但不一定相识）。 */

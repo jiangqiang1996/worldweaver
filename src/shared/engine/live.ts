@@ -7,6 +7,11 @@ import type { Rng } from '../rng'
 import { applyOne, cloneState, setChange } from './reducer'
 import { getRegion } from './selectors'
 import { isAcquainted, isKin } from './lineage'
+import {
+  buildDialogueContext, buildLiveContext,
+  CharacterAgentUnavailableError,
+  type CharacterAgentPort
+} from './character-agent'
 
 // ---------- 时间与倍率 ----------
 export const MINUTES_PER_HOUR = 60
@@ -161,28 +166,19 @@ export interface LiveState {
   initialized: boolean
 }
 
-export interface DialogueContext {
-  year: number
-  dateLabel: string
-  regionName: string
-  a: Character
-  b: Character
-  affinity: number
-  sameFaction: boolean
-  acquainted: boolean
-  topic: string
-}
-
-/** 可选模型对话生成器；返回 null 时降级为确定性规则对白。 */
-export type DialogueProvider = (ctx: DialogueContext) => Promise<string[] | null>
-
 export interface AdvanceLiveInput {
   live: LiveState
   state: WorldState
   worldId: string
   deltaMinutes: number
   rng: Rng
-  dialogue?: DialogueProvider
+  /** 角色独立 Agent 端口：每个角色自己决定行动与说出对白。 */
+  characterAgent?: CharacterAgentPort
+  /** AI-only 模式：角色行为必须来自 Agent，失败即抛错暂停，不降级为规则对白/随机行动。 */
+  requireAgents?: boolean
+  /** 角色 Agent 认知边界内的历史事件（标题），用于构建记忆上下文。 */
+  history?: ReadonlyArray<{ id: string; title: string }>
+  narrativeStyle?: string
 }
 
 export interface AdvanceLiveResult {
@@ -197,6 +193,12 @@ export interface AdvanceLiveResult {
 }
 
 const TALK_RADIUS = 30
+/** 角色 Agent 可见并主动寻访的半径；跨区域相邻角色也可据此结缘。 */
+const NEARBY_RADIUS = 420
+/** AI-only 下每个角色两次模型决策的最小真实时间间隔，避免高倍速下请求风暴。 */
+const STRICT_DECISION_REAL_SECONDS = 1.2
+/** AI-only 下同一角色两次对话之间的最小真实时间间隔。 */
+const STRICT_CONVERSATION_COOLDOWN_REAL_SECONDS = 4
 const TRAIL_LIMIT = 48
 const ACTIVITY_LIMIT = 160
 const CONVERSATION_LIMIT = 24
@@ -344,7 +346,7 @@ export function initLiveState(input: {
   return { state, live }
 }
 
-function defaultDialogue(ctx: DialogueContext, rng: Rng): string[] {
+function defaultDialogue(ctx: { a: Character; b: Character; regionName: string; affinity: number; sameFaction: boolean; acquainted: boolean; topic: string }, rng: Rng): string[] {
   const { a, b, regionName, affinity, sameFaction, acquainted, topic } = ctx
   if (!acquainted) {
     const aLine = rng.pick([
@@ -415,7 +417,11 @@ function topicFor(ch: Character, rng: Rng): string {
 
 /** 推进实时世界。返回本轮产生的新事件、行动流与是否到达年份边界。 */
 export async function advanceLive(input: AdvanceLiveInput): Promise<AdvanceLiveResult> {
-  const { live, worldId, rng, dialogue } = input
+  const { live, worldId, rng } = input
+  const strict = input.requireAgents === true
+  if (strict && !input.characterAgent) {
+    throw new CharacterAgentUnavailableError('', '系统', 'AI-only 模式未装配角色 Agent')
+  }
   let state = cloneState(input.state)
   const newEvents: WorldEvent[] = []
   const batchActivities: LiveActivity[] = []
@@ -508,26 +514,47 @@ export async function advanceLive(input: AdvanceLiveInput): Promise<AdvanceLiveR
     const acquainted = isAcquainted(chA, chB)
     const topic = topicFor(rng.chance(0.5) ? chA : chB, rng)
     const clock = dateFromTotalMinutes(startYear, minute)
-    const ctx: DialogueContext = {
-      year: clock.year, dateLabel: clock.dateLabel, regionName,
-      a: chA, b: chB, affinity,
-      sameFaction: !!chA.affiliationId && chA.affiliationId === chB.affiliationId,
-      acquainted,
-      topic
-    }
+    const events = input.history ?? []
+    const narrativeStyle = input.narrativeStyle ?? ''
     let lines: string[] | null = null
-    if (dialogue) {
-      try {
-        lines = await dialogue(ctx)
+    const deltas: [number, number] = [0, 0]
+    if (strict) {
+      // AI-only：每个角色由自己的 Agent 依次发言，双方根据已发生对话决定内容与是否继续
+      const history: string[] = []
+      const texts: string[] = []
+      const order = [aid, bid, aid, bid]
+      for (let turn = 0; turn < order.length; turn++) {
+        const speakerId = order[turn]
+        const listenerId = speakerId === aid ? bid : aid
+        const chSpeaker = speakerId === aid ? chA : chB
+        const tctx = buildDialogueContext(
+          state, events, speakerId, listenerId, clock.year, regionName, topic, history, turn, narrativeStyle
+        )
+        let out: Awaited<ReturnType<CharacterAgentPort['speak']>>
+        try {
+          out = await input.characterAgent!.speak(tctx)
+        } catch (err) {
+          throw new CharacterAgentUnavailableError(speakerId, chSpeaker.name, err instanceof Error ? err.message : String(err))
+        }
         calls += 1
-        // 约定：模型返回文本数组；token 统计由主进程网关累加
-      } catch {
-        lines = null
+        if (!out) throw new CharacterAgentUnavailableError(speakerId, chSpeaker.name, '对白输出为空或格式非法')
+        tokensUsed += out.tokens ?? 0
+        texts.push(out.speech.text)
+        history.push(`${chSpeaker.name}：「${out.speech.text}」`)
+        if (speakerId === aid) deltas[0] += out.speech.affinityDelta ?? 0
+        else deltas[1] += out.speech.affinityDelta ?? 0
+        if (turn >= 1 && !out.speech.continueConversation) break
       }
+      if (texts.length < 2) throw new CharacterAgentUnavailableError(aid, chA.name, '对话至少需要双方各说一句')
+      lines = texts
+    } else {
+      lines = defaultDialogue({
+        regionName, a: chA, b: chB, affinity, acquainted, topic,
+        sameFaction: !!chA.affiliationId && chA.affiliationId === chB.affiliationId
+      }, rng)
     }
-    if (!lines || !lines.length) lines = defaultDialogue(ctx, rng)
 
-    const dialogueLines: DialogueLine[] = lines.map((text, i) => ({
+    const dialogueLines: DialogueLine[] = (lines ?? []).map((text, i) => ({
       speakerId: i % 2 === 0 ? aid : bid,
       speakerName: i % 2 === 0 ? chA.name : chB.name,
       targetId: i % 2 === 0 ? bid : aid,
@@ -535,7 +562,7 @@ export async function advanceLive(input: AdvanceLiveInput): Promise<AdvanceLiveR
     }))
     live.seq++
     const cid = `conv_${live.seq}`
-    const duration = rng.int(25, 90)
+    const duration = strict ? 25 + dialogueLines.length * 15 : rng.int(25, 90)
     const conv: LiveConversation = {
       id: cid,
       participantIds: [aid, bid],
@@ -553,9 +580,10 @@ export async function advanceLive(input: AdvanceLiveInput): Promise<AdvanceLiveR
     a.conversationId = cid; a.targetX = undefined; a.targetY = undefined; a.targetCharacterId = undefined; a.kind = 'dialogue'; a.label = `与${chB.name}交谈`
     b.conversationId = cid; b.targetX = undefined; b.targetY = undefined; b.targetCharacterId = undefined; b.kind = 'dialogue'; b.label = `与${chA.name}交谈`
 
-    const delta = affinity < -20 ? -rng.int(1, 3) : acquainted ? rng.int(2, 6) : rng.int(1, 3)
-    const effA = clamp((chA.relations?.[bid]?.affinity ?? 0) + delta, -100, 100)
-    const effB = clamp((chB.relations?.[aid]?.affinity ?? 0) + delta, -100, 100)
+    // AI-only 模式下好感变化来自双方 Agent 对白自报的态度，不掷骰子决定关系
+    const delta = strict ? 0 : affinity < -20 ? -rng.int(1, 3) : acquainted ? rng.int(2, 6) : rng.int(1, 3)
+    const effA = clamp((chA.relations?.[bid]?.affinity ?? 0) + (strict ? clamp(deltas[0], -10, 10) : delta), -100, 100)
+    const effB = clamp((chB.relations?.[aid]?.affinity ?? 0) + (strict ? clamp(deltas[1], -10, 10) : delta), -100, 100)
     const narrative = dialogueLines.map((l) => `${l.speakerName}：「${l.text}」`).join('\n')
     const effects = [
       setChange(`characters.${aid}.relations.${bid}.affinity`, effA, acquainted ? '交谈' : '初次相识'),
@@ -609,6 +637,7 @@ export async function advanceLive(input: AdvanceLiveInput): Promise<AdvanceLiveR
     }
     const targetMinute = live.clock.totalMinutes + stepMinutes
     currentMinute = targetMinute
+    live.clock = dateFromTotalMinutes(startYear, targetMinute)
     const actors = Object.values(live.actors)
     const alive = new Set(state.characters.filter((c) => c.state.alive && c.agent.enabled).map((c) => c.id))
 
@@ -622,8 +651,12 @@ export async function advanceLive(input: AdvanceLiveInput): Promise<AdvanceLiveR
           a.conversationId = undefined
           a.kind = 'idle'
           a.label = '驻足片刻'
-          a.cooldownUntilMinute = targetMinute + rng.int(240, 720)
-          a.nextDecisionMinute = targetMinute + rng.int(10, 60)
+          a.cooldownUntilMinute = strict
+            ? targetMinute + Math.max(240, Math.round(live.speed * STRICT_CONVERSATION_COOLDOWN_REAL_SECONDS))
+            : targetMinute + rng.int(240, 720)
+          a.nextDecisionMinute = strict
+            ? targetMinute + Math.max(120, Math.round(live.speed * STRICT_DECISION_REAL_SECONDS))
+            : targetMinute + rng.int(10, 60)
         }
       }
     }
@@ -633,6 +666,22 @@ export async function advanceLive(input: AdvanceLiveInput): Promise<AdvanceLiveR
       live.conversations.splice(0, live.conversations.length - CONVERSATION_LIMIT)
     }
 
+    // AI-only：已在交谈半径内的角色先由各自 Agent 开场，避免先为空闲角色逐个请求决策再对话
+    if (strict) {
+      for (let i = 0; i < actors.length; i++) {
+        const a = actors[i]
+        if (!alive.has(a.id) || a.conversationId || targetMinute < a.cooldownUntilMinute) continue
+        for (let j = i + 1; j < actors.length; j++) {
+          const b = actors[j]
+          if (!alive.has(b.id) || b.conversationId || targetMinute < b.cooldownUntilMinute) continue
+          if (dist(a, b) <= TALK_RADIUS) {
+            await startConversation(a.id, b.id, targetMinute)
+            break
+          }
+        }
+      }
+    }
+
     // 2. 逐个角色决策与移动
     for (const actor of actors) {
       if (!alive.has(actor.id)) continue
@@ -640,67 +689,136 @@ export async function advanceLive(input: AdvanceLiveInput): Promise<AdvanceLiveR
       if (!ch) continue
       if (actor.conversationId) continue
 
-      // 决策：寻人对话 / 前往区域 / 就地行动
+      // 决策：AI-only 模式下由该角色自己的 Agent 决定；否则使用离线规则基线
       if (targetMinute >= actor.nextDecisionMinute && !actor.targetX) {
-        const others = actors.filter((o) =>
-          o.id !== actor.id && alive.has(o.id) && !o.conversationId && targetMinute >= o.cooldownUntilMinute
-        )
-        const roll = rng.next()
-        if (others.length && roll < 0.36) {
-          // 优先选择关系较近或同势力者
-          const weights = others.map((o) => {
-            const other = state.characters.find((c) => c.id === o.id)
-            const acquainted = isAcquainted(ch, other)
-            const rel = ch.relations?.[o.id]?.affinity ?? 0
-            const same = ch.affiliationId && other?.affiliationId === ch.affiliationId
-            // 陌生人极少主动寻访，熟人/血脉/同门才常相往来
-            return (acquainted ? 3 : 0.15) + Math.max(0, rel) / 30 + (same ? 1.5 : 0) + (isKin(ch, other) ? 1 : 0)
-          })
-          const chosen = rng.weighted(others, weights)
-          actor.targetCharacterId = chosen.id
-          actor.targetX = chosen.x
-          actor.targetY = chosen.y
-          actor.kind = 'gather'
-          actor.label = `动身寻访${state.characters.find((c) => c.id === chosen.id)?.name ?? '故人'}`
-          pushActivity({
-            characterId: actor.id, characterName: ch.name, kind: 'gather',
-            text: `${actor.label}（往${getRegion(state, chosen.regionId)?.name ?? '前方'}）`,
-            targetCharacterId: chosen.id,
-            x: Math.round(actor.x), y: Math.round(actor.y)
-          })
-        } else if (roll < 0.72 && state.regions.length) {
+        if (strict) {
+          const clock = dateFromTotalMinutes(startYear, targetMinute)
+          const nearby = actors
+            .filter((o) => o.id !== actor.id && alive.has(o.id) && dist(actor, o) <= NEARBY_RADIUS)
+            .map((o) => {
+              const otherCh = state.characters.find((c) => c.id === o.id)
+              return {
+                id: o.id,
+                name: otherCh?.name ?? o.id,
+                x: Math.round(o.x),
+                y: Math.round(o.y),
+                regionId: o.regionId,
+                affinity: ch.relations?.[o.id]?.affinity ?? 0,
+                acquainted: isAcquainted(ch, otherCh),
+                busy: !!o.conversationId
+              }
+            })
+          const ctx = buildLiveContext(
+            state, input.history ?? [], actor.id, clock,
+            { x: Math.round(actor.x), y: Math.round(actor.y) }, nearby, input.narrativeStyle ?? ''
+          )
+          let out: Awaited<ReturnType<CharacterAgentPort['decideLive']>>
+          try {
+            out = await input.characterAgent!.decideLive(ctx)
+          } catch (err) {
+            throw new CharacterAgentUnavailableError(actor.id, ch.name, err instanceof Error ? err.message : String(err))
+          }
+          calls += 1
+          if (!out) throw new CharacterAgentUnavailableError(actor.id, ch.name, '实时行动意图为空或格式非法')
+          tokensUsed += out.tokens ?? 0
+          const intent = out.intent
           const curRegion = getRegion(state, ch.locationRegionId)
-          const candidates = curRegion?.adjacency.length
-            ? curRegion.adjacency.map((id) => getRegion(state, id)).filter((r): r is NonNullable<typeof r> => !!r)
-            : state.regions
-          const dest = rng.pick(candidates.length ? candidates : state.regions)
-          actor.targetRegionId = dest.id
-          actor.targetX = clamp((dest.x ?? 500) + (rng.next() - 0.5) * 34, 60, 940)
-          actor.targetY = clamp((dest.y ?? 340) + (rng.next() - 0.5) * 34, 60, 640)
+          actor.nextDecisionMinute = targetMinute + Math.max(120, Math.round(live.speed * STRICT_DECISION_REAL_SECONDS))
+          actor.kind = intent.kind
+          actor.label = intent.label
           actor.targetCharacterId = undefined
-          actor.kind = 'move'
-          actor.label = `前往${dest.name}`
+          actor.targetRegionId = undefined
+          actor.targetX = undefined
+          actor.targetY = undefined
+          if (intent.kind === 'gather' && intent.targetCharacterId) {
+            const t = live.actors[intent.targetCharacterId]
+            if (t && alive.has(t.id) && !t.conversationId) {
+              actor.targetCharacterId = t.id
+              actor.targetX = t.x
+              actor.targetY = t.y
+            } else {
+              actor.kind = 'idle'
+              actor.label = '静候来日'
+            }
+          } else if (intent.kind === 'move' && intent.targetRegionId) {
+            const dest = getRegion(state, intent.targetRegionId)
+            if (dest && curRegion?.adjacency.includes(dest.id) && dest.status !== 'ruined') {
+              actor.targetRegionId = dest.id
+              actor.targetX = clamp((dest.x ?? 500) + (rng.next() - 0.5) * 34, 60, 940)
+              actor.targetY = clamp((dest.y ?? 340) + (rng.next() - 0.5) * 34, 60, 640)
+            } else {
+              actor.kind = 'idle'
+              actor.label = '止步不前'
+            }
+          }
           pushActivity({
-            characterId: actor.id, characterName: ch.name, kind: 'move',
-            text: `${ch.name}启程前往${dest.name}`,
-            regionId: dest.id,
+            characterId: actor.id, characterName: ch.name, kind: actor.kind,
+            text: intent.label,
+            targetCharacterId: actor.targetCharacterId,
+            regionId: actor.targetRegionId ?? ch.locationRegionId,
             x: Math.round(actor.x), y: Math.round(actor.y)
           })
         } else {
-          const local = rng.pick([
-            { kind: 'cultivate' as const, label: '打坐吐纳，参悟功法' },
-            { kind: 'explore' as const, label: '踏勘周遭，寻访机缘' },
-            { kind: 'rest' as const, label: '歇息调息，静待来日' }
-          ])
-          actor.kind = local.kind
-          actor.label = local.label
-          actor.nextDecisionMinute = targetMinute + rng.int(90, 300)
-          pushActivity({
-            characterId: actor.id, characterName: ch.name, kind: local.kind,
-            text: `${ch.name}${local.label}`,
-            regionId: ch.locationRegionId,
-            x: Math.round(actor.x), y: Math.round(actor.y)
-          })
+          const others = actors.filter((o) =>
+            o.id !== actor.id && alive.has(o.id) && !o.conversationId && targetMinute >= o.cooldownUntilMinute
+          )
+          const roll = rng.next()
+          if (others.length && roll < 0.36) {
+            // 优先选择关系较近或同势力者
+            const weights = others.map((o) => {
+              const other = state.characters.find((c) => c.id === o.id)
+              const acquainted = isAcquainted(ch, other)
+              const rel = ch.relations?.[o.id]?.affinity ?? 0
+              const same = ch.affiliationId && other?.affiliationId === ch.affiliationId
+              // 陌生人极少主动寻访，熟人/血脉/同门才常相往来
+              return (acquainted ? 3 : 0.15) + Math.max(0, rel) / 30 + (same ? 1.5 : 0) + (isKin(ch, other) ? 1 : 0)
+            })
+            const chosen = rng.weighted(others, weights)
+            actor.targetCharacterId = chosen.id
+            actor.targetX = chosen.x
+            actor.targetY = chosen.y
+            actor.kind = 'gather'
+            actor.label = `动身寻访${state.characters.find((c) => c.id === chosen.id)?.name ?? '故人'}`
+            pushActivity({
+              characterId: actor.id, characterName: ch.name, kind: 'gather',
+              text: `${actor.label}（往${getRegion(state, chosen.regionId)?.name ?? '前方'}）`,
+              targetCharacterId: chosen.id,
+              x: Math.round(actor.x), y: Math.round(actor.y)
+            })
+          } else if (roll < 0.72 && state.regions.length) {
+            const curRegion = getRegion(state, ch.locationRegionId)
+            const candidates = curRegion?.adjacency.length
+              ? curRegion.adjacency.map((id) => getRegion(state, id)).filter((r): r is NonNullable<typeof r> => !!r)
+              : state.regions
+            const dest = rng.pick(candidates.length ? candidates : state.regions)
+            actor.targetRegionId = dest.id
+            actor.targetX = clamp((dest.x ?? 500) + (rng.next() - 0.5) * 34, 60, 940)
+            actor.targetY = clamp((dest.y ?? 340) + (rng.next() - 0.5) * 34, 60, 640)
+            actor.targetCharacterId = undefined
+            actor.kind = 'move'
+            actor.label = `前往${dest.name}`
+            pushActivity({
+              characterId: actor.id, characterName: ch.name, kind: 'move',
+              text: `${ch.name}启程前往${dest.name}`,
+              regionId: dest.id,
+              x: Math.round(actor.x), y: Math.round(actor.y)
+            })
+          } else {
+            const local = rng.pick([
+              { kind: 'cultivate' as const, label: '打坐吐纳，参悟功法' },
+              { kind: 'explore' as const, label: '踏勘周遭，寻访机缘' },
+              { kind: 'rest' as const, label: '歇息调息，静待来日' }
+            ])
+            actor.kind = local.kind
+            actor.label = local.label
+            actor.nextDecisionMinute = targetMinute + rng.int(90, 300)
+            pushActivity({
+              characterId: actor.id, characterName: ch.name, kind: local.kind,
+              text: `${ch.name}${local.label}`,
+              regionId: ch.locationRegionId,
+              x: Math.round(actor.x), y: Math.round(actor.y)
+            })
+          }
         }
       }
 
@@ -724,7 +842,9 @@ export async function advanceLive(input: AdvanceLiveInput): Promise<AdvanceLiveR
         if (d <= travel || d < 4) {
           actor.x = actor.targetX
           actor.y = actor.targetY
-          actor.nextDecisionMinute = targetMinute + rng.int(10, 45)
+          actor.nextDecisionMinute = strict
+            ? Math.max(actor.nextDecisionMinute, targetMinute + Math.max(120, Math.round(live.speed * STRICT_DECISION_REAL_SECONDS)))
+            : targetMinute + rng.int(10, 45)
           if (actor.targetRegionId) {
             const dest = getRegion(state, actor.targetRegionId)
             actor.label = `抵达${dest?.name ?? '目的地'}`
@@ -768,19 +888,45 @@ export async function advanceLive(input: AdvanceLiveInput): Promise<AdvanceLiveR
         if (!alive.has(b.id) || b.conversationId || targetMinute < b.cooldownUntilMinute) continue
         const byA = state.characters.find((c) => c.id === a.id)
         const byB = state.characters.find((c) => c.id === b.id)
-        const meets = isAcquainted(byA, byB) ? 0.7 : 0.22
-        if (dist(a, b) <= TALK_RADIUS && rng.chance(meets)) {
-          await startConversation(a.id, b.id, targetMinute)
-          startedHere++
-          break
+        if (strict) {
+          // AI-only：物理接近即开场，台词与好感变化全部来自双方各自的 Agent，不掷骰子制造相识
+          if (dist(a, b) <= TALK_RADIUS) {
+            await startConversation(a.id, b.id, targetMinute)
+            startedHere++
+            break
+          }
+        } else {
+          const meets = isAcquainted(byA, byB) ? 0.7 : 0.22
+          if (dist(a, b) <= TALK_RADIUS && rng.chance(meets)) {
+            await startConversation(a.id, b.id, targetMinute)
+            startedHere++
+            break
+          }
         }
       }
     }
-    // 高倍速下角色单步位移很大，容易越过彼此；每次推进最多补一次代表性相遇，
-    // 优先补熟人之间的往来，陌生人之间仅偶发结识，避免强行把所有人都拉到一起。
+    // 高倍速下角色单步位移很大，容易越过彼此；每次推进最多补一次代表性相遇。
+    // AI-only 模式下只补本步物理距离处于可见范围内的一对，不按熟人权重随机拉人对话。
     if (startedHere === 0 && !representativeUsed && stepMinutes >= 240 && actors.length >= 2) {
       const free = actors.filter((a) => alive.has(a.id) && !a.conversationId && targetMinute >= a.cooldownUntilMinute)
-      if (free.length >= 2) {
+      if (strict) {
+        let closest: [typeof free[number], typeof free[number]] | null = null
+        let best = NEARBY_RADIUS
+        for (let i = 0; i < free.length; i++) {
+          for (let j = i + 1; j < free.length; j++) {
+            const d = dist(free[i], free[j])
+            if (d <= best) { best = d; closest = [free[i], free[j]] }
+          }
+        }
+        if (closest) {
+          const [a, b] = closest
+          const mid = { x: Math.round((a.x + b.x) / 2), y: Math.round((a.y + b.y) / 2) }
+          a.x = mid.x - 8; a.y = mid.y
+          b.x = mid.x + 8; b.y = mid.y
+          await startConversation(a.id, b.id, targetMinute)
+          representativeUsed = true
+        }
+      } else if (free.length >= 2) {
         const charById = (id: string) => state.characters.find((c) => c.id === id)
         const knownPairs: Array<[typeof free[number], typeof free[number]]> = []
         const strangerPairs: Array<[typeof free[number], typeof free[number]]> = []
@@ -802,8 +948,7 @@ export async function advanceLive(input: AdvanceLiveInput): Promise<AdvanceLiveR
       }
     }
 
-    // 4. 推进世界时钟
-    live.clock = dateFromTotalMinutes(startYear, targetMinute)
+    // 4. 年份边界交由年度事务结算
     if (hitBoundary) {
       completedYears.push(live.clock.year - 1)
       break

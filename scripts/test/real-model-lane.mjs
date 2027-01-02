@@ -80,6 +80,8 @@ export function realModelLaneVariables(vars) {
   if (usable(modelId) && modelId.trim() !== REAL_MODEL_TEXT_MODEL_ID) {
     missing.push(`REAL_MODEL_TEXT_MODEL_ID 必须固定为 ${REAL_MODEL_TEXT_MODEL_ID}`)
   }
+  // 真实模型车道强制 AI-only：角色行为必须来自各自 dsh agent，禁止规则兜底
+  env.WORLDWEAVER_REQUIRE_CHARACTER_AGENTS = '1'
   return { env, missing }
 }
 

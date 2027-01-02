@@ -23,12 +23,16 @@ const api = {
   },
   providers: {
     get: invoke(IPC.PROVIDERS_GET),
+    catalog: invoke(IPC.PROVIDERS_CATALOG),
     save: invoke(IPC.PROVIDER_SAVE),
     delete: invoke(IPC.PROVIDER_DELETE),
     setEnabled: invoke(IPC.PROVIDER_ENABLE),
     discoverModels: invoke(IPC.MODELS_DISCOVER),
+    listModels: invoke(IPC.MODELS_LIST),
     setDefaultModel: invoke(IPC.DEFAULT_MODEL_SET),
-    setGenerationDefaults: invoke(IPC.GENERATION_DEFAULTS_SET)
+    setGenerationDefaults: invoke(IPC.GENERATION_DEFAULTS_SET),
+    getBindings: invoke(IPC.BINDINGS_GET),
+    saveBindings: invoke(IPC.BINDINGS_SAVE)
   },
   worlds: {
     list: invoke(IPC.WORLDS_LIST),
@@ -59,7 +63,15 @@ const api = {
     abort: invoke(IPC.ASSISTANT_ABORT),
     history: invoke(IPC.ASSISTANT_HISTORY),
     newSession: invoke(IPC.ASSISTANT_NEW_SESSION),
-    webSearch: invoke(IPC.ASSISTANT_WEB_SEARCH)
+    webSearch: invoke(IPC.ASSISTANT_WEB_SEARCH),
+    sessions: invoke(IPC.ASSISTANT_SESSIONS),
+    switchSession: invoke(IPC.ASSISTANT_SESSION_SWITCH),
+    deleteSession: invoke(IPC.ASSISTANT_SESSION_DELETE),
+    setSessionModel: invoke(IPC.ASSISTANT_SESSION_MODEL),
+    setSessionThinking: invoke(IPC.ASSISTANT_SESSION_THINKING),
+    context: invoke(IPC.ASSISTANT_CONTEXT),
+    deleteMessage: invoke(IPC.ASSISTANT_MESSAGE_DELETE),
+    truncateFrom: invoke(IPC.ASSISTANT_MESSAGE_TRUNCATE)
   },
   live: {
     start: invoke(IPC.LIVE_START),

@@ -4,12 +4,12 @@ import type { WorldBundle, WorldSummary, WorkspaceMeta } from '../main/storage/w
 import type { PushEvent, RunStatus } from '../main/simulation/orchestrator'
 import type { PublicModelSettings } from '../main/agent/model-gateway'
 import type { PublicProviderState, ProviderTestResult } from '../main/agent/provider-store'
-import type { ProviderInput, ProviderModel } from '../shared/provider'
+import type { CatalogProviderOption, ModelBindingsPatch, ModelBindingsState, ModelBindingEntry, ProviderInput, ProviderModel } from '../shared/provider'
 import type { ParsedCharacterFields } from '../shared/engine/character-parse'
 import type { Character, CharacterPatch } from '../shared/schema'
 import type { LiveView } from '../shared/engine/live'
 import type { WorldDraft } from '../shared/engine/world-parse'
-import type { AssistantMessage, AssistantSendResult } from '../main/agent/assistant'
+import type { AssistantContextUsage, AssistantMessage, AssistantSendResult, AssistantSessionSummary } from '../main/agent/assistant'
 import type { WebFetchResult, WebSearchResult } from '../main/agent/web-search'
 import type { McpUiSettings, McpStatusPush } from '../main/mcp/settings'
 
@@ -24,12 +24,16 @@ export interface WorldWeaverApi {
   }
   providers: {
     get: () => Promise<IpcResult<PublicProviderState>>
+    catalog: () => Promise<IpcResult<readonly CatalogProviderOption[]>>
     save: (payload: ProviderInput) => Promise<IpcResult<PublicProviderState>>
     delete: (payload: { id: string }) => Promise<IpcResult<PublicProviderState>>
     setEnabled: (payload: { id: string; enabled: boolean }) => Promise<IpcResult<PublicProviderState>>
     discoverModels: (payload: { providerId: string }) => Promise<IpcResult<ProviderModel[]>>
+    listModels: () => Promise<IpcResult<Array<{ value: string; label: string; providerId: string; modelId: string; api: string; reasoningEfforts?: Record<string, string | null>; catalog: boolean }>>>
     setDefaultModel: (payload: { defaultModelId: string | null }) => Promise<IpcResult<PublicProviderState>>
     setGenerationDefaults: (payload: { temperature?: number; maxTokens?: number }) => Promise<IpcResult<PublicProviderState>>
+    getBindings: () => Promise<IpcResult<ModelBindingsState>>
+    saveBindings: (payload: ModelBindingsPatch) => Promise<IpcResult<ModelBindingsState>>
   }
   worlds: {
     list: () => Promise<IpcResult<WorldSummary[]>>
@@ -67,12 +71,20 @@ export interface WorldWeaverApi {
     createFromText: (payload: { text: string; draft?: WorldDraft }) => Promise<IpcResult<WorldBundle>>
   }
   assistant: {
-    send: (payload: { scope: 'global' | 'project'; worldId?: string; sessionId?: string; text: string; webSearch?: boolean }) =>
+    send: (payload: { scope: 'global' | 'project'; worldId?: string; sessionId?: string; text: string; webSearch?: boolean; modelId?: string | null; thinkingLevel?: string | null }) =>
       Promise<IpcResult<AssistantSendResult>>
     abort: (payload: { scope: 'global' | 'project'; worldId?: string; sessionId?: string }) => Promise<IpcResult<boolean>>
     history: (payload: { scope: 'global' | 'project'; worldId?: string; sessionId?: string }) => Promise<IpcResult<AssistantMessage[]>>
     newSession: (payload: { scope: 'global' | 'project'; worldId?: string }) => Promise<IpcResult<{ sessionId: string; messages: AssistantMessage[] }>>
     webSearch: (payload: { query: string; fetchUrl?: string }) => Promise<IpcResult<{ search: WebSearchResult; page?: WebFetchResult }>>
+    sessions: (payload: { scope: 'global' | 'project'; worldId?: string }) => Promise<IpcResult<AssistantSessionSummary[]>>
+    switchSession: (payload: { scope: 'global' | 'project'; worldId?: string; sessionId: string }) => Promise<IpcResult<{ sessionId: string; messages: AssistantMessage[] }>>
+    deleteSession: (payload: { scope: 'global' | 'project'; worldId?: string; sessionId: string }) => Promise<IpcResult<boolean>>
+    setSessionModel: (payload: { scope: 'global' | 'project'; worldId?: string; sessionId?: string; modelId: string | null }) => Promise<IpcResult<AssistantSessionSummary>>
+    setSessionThinking: (payload: { scope: 'global' | 'project'; worldId?: string; sessionId?: string; thinkingLevel: string | null }) => Promise<IpcResult<AssistantSessionSummary>>
+    context: (payload: { scope: 'global' | 'project'; worldId?: string; sessionId?: string }) => Promise<IpcResult<AssistantContextUsage>>
+    deleteMessage: (payload: { scope: 'global' | 'project'; worldId?: string; sessionId?: string; messageId: string }) => Promise<IpcResult<AssistantMessage[]>>
+    truncateFrom: (payload: { scope: 'global' | 'project'; worldId?: string; sessionId?: string; messageId: string }) => Promise<IpcResult<AssistantMessage[]>>
   }
   live: {
     start: (payload: { worldId: string; speed?: number }) => Promise<IpcResult<LiveView>>
@@ -97,4 +109,4 @@ declare global {
   }
 }
 
-export type { WorldBundle, WorldSummary, WorkspaceMeta, PushEvent, RunStatus, PublicModelSettings, ProjectMeta, WorldEvent, WorldState, DivineCommand, ParsedCharacterFields, LiveView, McpUiSettings, McpStatusPush, PublicProviderState, ProviderTestResult, ProviderInput, ProviderModel, WorldDraft, AssistantMessage, AssistantSendResult, WebSearchResult, WebFetchResult }
+export type { WorldBundle, WorldSummary, WorkspaceMeta, PushEvent, RunStatus, PublicModelSettings, ProjectMeta, WorldEvent, WorldState, DivineCommand, ParsedCharacterFields, LiveView, McpUiSettings, McpStatusPush, PublicProviderState, ProviderTestResult, ProviderInput, ProviderModel, CatalogProviderOption, ModelBindingsState, ModelBindingsPatch, ModelBindingEntry, WorldDraft, AssistantMessage, AssistantSendResult, AssistantSessionSummary, AssistantContextUsage, WebSearchResult, WebFetchResult }

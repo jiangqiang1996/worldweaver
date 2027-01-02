@@ -18,6 +18,8 @@ export const useWorldStore = defineStore('world', () => {
   const lastError = ref('')
   const recentPush = ref<PushEvent[]>([])
   const liveFrame = ref<LiveView | null>(null)
+  const autoEvolve = ref(false)
+  const autoIntervalMs = ref(800)
   const theme = ref<'light' | 'dark'>((localStorage.getItem('ww-theme') as 'light' | 'dark') || 'light')
 
   const currentWorldId = computed(() => bundle.value?.project.id ?? '')
@@ -27,6 +29,7 @@ export const useWorldStore = defineStore('world', () => {
   /** 单调递增的刷新序号：并发 push 与显式刷新只接受最后一次结果。 */
   let refreshSeq = 0
   let unsubscribe: (() => void) | null = null
+  let autoTimer: ReturnType<typeof setTimeout> | null = null
 
   function setTheme(next: 'light' | 'dark') {
     theme.value = next
@@ -44,7 +47,46 @@ export const useWorldStore = defineStore('world', () => {
     notice.value = msg
   }
 
+  function stopAutoEvolve(message?: string) {
+    autoEvolve.value = false
+    if (autoTimer) { clearTimeout(autoTimer); autoTimer = null }
+    if (message) say(message)
+  }
+
+  function startAutoEvolve(intervalMs?: number) {
+    if (typeof intervalMs === 'number' && intervalMs >= 100) autoIntervalMs.value = intervalMs
+    if (autoEvolve.value || !currentWorldId.value) return
+    autoEvolve.value = true
+    say('自我演化已启动，将逐年自动推进并在自动暂停条件触发时停下。')
+    autoTimer = setTimeout(() => { void autoTick() }, autoIntervalMs.value)
+  }
+
+  async function autoTick() {
+    autoTimer = null
+    if (!autoEvolve.value || !currentWorldId.value) return
+    const id = currentWorldId.value
+    try {
+      await advance(1)
+      if (!autoEvolve.value || currentWorldId.value !== id) return
+      const msg = runStatus.value.lastMessage ?? ''
+      const paused = runStatus.value.runState === 'paused' ||
+        /自动暂停|预算触顶|陨落|重大事件|神谕已生效|模型连续失败/.test(msg)
+      if (paused) {
+        stopAutoEvolve(`自我演化已自动暂停：${msg || '触发自动暂停规则'}`)
+        return
+      }
+    } catch (err) {
+      fail(err)
+      stopAutoEvolve()
+      return
+    }
+    if (autoEvolve.value && currentWorldId.value === id) {
+      autoTimer = setTimeout(() => { void autoTick() }, autoIntervalMs.value)
+    }
+  }
+
   function clearWorld() {
+    stopAutoEvolve()
     refreshSeq += 1
     bundle.value = null
     liveFrame.value = null
@@ -139,6 +181,7 @@ export const useWorldStore = defineStore('world', () => {
   }
 
   async function openWorld(worldId: string) {
+    stopAutoEvolve()
     const seq = ++refreshSeq
     busy.value = true
     try {
@@ -197,6 +240,7 @@ export const useWorldStore = defineStore('world', () => {
 
   async function rewind(targetYear: number, rerollToFrontier = false) {
     if (!bundle.value) return undefined
+    stopAutoEvolve()
     busy.value = true
     try {
       const id = bundle.value.project.id
@@ -224,10 +268,12 @@ export const useWorldStore = defineStore('world', () => {
     try { await api.worlds.pause(bundle.value.project.id) } catch (err) { fail(err) }
   }
   async function cancel() {
+    stopAutoEvolve()
     if (!bundle.value) return
     try { await api.worlds.cancel(bundle.value.project.id) } catch (err) { fail(err) }
   }
   async function deleteWorld(id: string) {
+    stopAutoEvolve()
     await api.worlds.delete(id)
     if (bundle.value?.project.id === id) clearWorld()
     await loadWorlds()
@@ -288,6 +334,15 @@ export const useWorldStore = defineStore('world', () => {
   async function discoverModels(providerId: string): Promise<ProviderModel[]> {
     return api.providers.discoverModels(providerId)
   }
+  async function listModelOptions() {
+    return api.providers.listModels()
+  }
+  async function saveBindings(patch: import('../../shared/provider').ModelBindingsPatch) {
+    const bindings = await api.providers.saveBindings(patch)
+    await loadProviders()
+    settings.value = await api.settings.get()
+    return bindings
+  }
   async function setDefaultModel(defaultModelId: string | null) {
     providerState.value = await api.providers.setDefaultModel(defaultModelId)
     settings.value = await api.settings.get()
@@ -332,11 +387,12 @@ export const useWorldStore = defineStore('world', () => {
   }
 
   return {
-    workspace, settings, providerState, mcpSettings, worlds, bundle, runStatus, busy, notice, lastError, recentPush, theme, liveFrame,
+    workspace, settings, providerState, mcpSettings, worlds, bundle, runStatus, busy, notice, lastError, recentPush, theme, liveFrame, autoEvolve, autoIntervalMs,
     currentWorldId, frontier, isRunning,
     setTheme, say, fail, init, applyPush, loadWorlds, openWorld, createWorld, advance, fastForward,
     rewind, divine, pause, cancel, deleteWorld, renameWorld, updateConfig, updateCharacter, pickWorkspace,
-    testModel, loadProviders, saveProvider, deleteProvider, setProviderEnabled, discoverModels,
-    setDefaultModel, setGenerationDefaults, saveMcpSettings, regenerateMcpToken, startLive, pauseLive, setLiveSpeed, loadLiveView
+    testModel, loadProviders, saveProvider, deleteProvider, setProviderEnabled, discoverModels, listModelOptions, saveBindings,
+    setDefaultModel, setGenerationDefaults, saveMcpSettings, regenerateMcpToken, startLive, pauseLive, setLiveSpeed, loadLiveView,
+    startAutoEvolve, stopAutoEvolve
   }
 })

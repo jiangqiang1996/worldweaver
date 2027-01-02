@@ -54,7 +54,7 @@ beforeEach(async (ctx) => {
 afterEach(async () => {
   await orch?.dispose()
   if (root) await rm(root, { recursive: true, force: true })
-})
+}, 120_000)
 
 async function createSample() {
   return orch.createWorld({
@@ -174,7 +174,7 @@ describeReal('真实模型：产品链路验收', () => {
     expect(frame.running).toBe(true)
     // 真实模型在长提示词/排队时可能耗时数十秒；实时 tick 等待模型返回后才推进世界时钟，故轮询而非固定等待
     let live = orch.getLiveView(b.project.id)!
-    const deadline = Date.now() + 120_000
+    const deadline = Date.now() + 180_000
     while (live.stats.totalDialogues === 0 && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 500))
       live = orch.getLiveView(b.project.id)!
