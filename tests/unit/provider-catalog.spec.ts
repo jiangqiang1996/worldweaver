@@ -2,8 +2,9 @@ import { describe, it, expect } from 'vitest'
 import {
   PROVIDER_CATALOG, PROVIDER_APIS, ProviderInputSchema, chatCompletionsUrl,
   isLoopbackEndpoint, modelListEndpointPlan, modelRef, normalizeBaseUrl,
-  parseDiscoveredModels, parseModelRef
+  parseModelRef
 } from '../../src/shared/provider'
+import { parseDiscoveredModels } from '../../src/shared/model-discovery'
 
 describe('多供应商共享契约：目录、端点归一与模型发现', () => {
   it('官方目录包含主流商业与本机供应商且端点合法', () => {

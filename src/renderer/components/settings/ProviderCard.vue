@@ -27,7 +27,17 @@
       <div v-for="model in provider.models" :key="model.id" class="provider-model-row">
         <div class="provider-model-info">
           <span class="ww-mono provider-model-id">{{ model.id }}</span>
-          <span v-if="model.name && model.name !== model.id" class="ww-muted">{{ model.name }}</span>
+          <span v-if="(model.label || model.name) && (model.label || model.name) !== model.id" class="ww-muted">
+            {{ model.label || model.name }}
+          </span>
+          <span v-if="model.api" class="ww-pill">{{ model.api }}</span>
+          <span v-if="model.reasoningEfforts" class="ww-pill good">思考档位</span>
+          <span v-if="model.contextWindow" class="ww-muted ww-num" style="font-size: 10.5px">
+            上下文 {{ model.contextWindow }}
+          </span>
+          <span v-if="model.maxTokens" class="ww-muted ww-num" style="font-size: 10.5px">
+            输出 {{ model.maxTokens }}
+          </span>
         </div>
         <div class="provider-model-actions">
           <span v-if="defaultModelId === modelRef(provider.id, model.id)" class="ww-pill good">默认</span>
@@ -40,15 +50,25 @@
     </div>
 
     <div v-if="discoveredModels.length" class="provider-discovered">
-      <div class="ww-between">
+      <div class="ww-between" style="flex-wrap: wrap; gap: 6px">
         <span>发现 {{ discoveredModels.length }} 个模型（勾选后批量加入）</span>
-        <n-button size="tiny" @click="$emit('add-discovered', selectedDiscovered)">
-          添加所选（{{ selectedDiscovered.length }}）
-        </n-button>
+        <div class="ww-row" style="gap: 6px">
+          <n-button size="tiny" quaternary @click="selectAll">全选</n-button>
+          <n-button size="tiny" quaternary @click="selectNone">清空</n-button>
+          <n-button size="tiny" type="primary" @click="$emit('add-discovered', selectedDiscovered)">
+            添加所选（{{ selectedDiscovered.length }}）
+          </n-button>
+        </div>
       </div>
       <div class="provider-discovered-list">
         <n-checkbox-group v-model:value="selectedDiscovered" class="provider-discovered-group">
-          <n-checkbox v-for="m in discoveredModels" :key="m.id" :value="m.id" :label="m.id" />
+          <n-checkbox v-for="m in discoveredModels" :key="m.id" :value="m.id">
+            <span class="ww-mono">{{ m.id }}</span>
+            <span v-if="m.contextWindow" class="ww-muted" style="font-size: 10.5px; margin-left: 6px">
+              {{ m.contextWindow }} 上下文
+            </span>
+            <span v-if="m.reasoningEfforts" class="ww-pill good" style="margin-left: 6px">思考</span>
+          </n-checkbox>
         </n-checkbox-group>
       </div>
     </div>
@@ -100,6 +120,8 @@ watch(() => props.discoveredModels, (models) => {
   const existing = new Set(props.provider.models.map(m => m.id))
   selectedDiscovered.value = models.filter(m => !existing.has(m.id)).map(m => m.id)
 }, { immediate: true })
+function selectAll() { selectedDiscovered.value = props.discoveredModels.map(m => m.id) }
+function selectNone() { selectedDiscovered.value = [] }
 const apiLabel = computed(() => PROVIDER_API_LABELS[props.provider.api] ?? props.provider.api)
 </script>
 

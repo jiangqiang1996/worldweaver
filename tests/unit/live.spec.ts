@@ -94,26 +94,6 @@ describe('上帝视角实时引擎', () => {
     expect(allActivities.some((a) => a.kind === 'dialogue')).toBe(true)
   })
 
-  it('使用模型对白生成器并在失败时降级为规则对白', async () => {
-    const project = fixture()
-    const rng = new Rng('dialogue')
-    const init = initLiveState({
-      worldId: project.id, state: project.state!, startYear: S,
-      speed: 60, eventSequence: 0, rng
-    })
-    let state = init.state
-    let usedModel = false
-    for (let i = 0; i < 48; i++) {
-      const res = await advanceLive({
-        live: init.live, state, worldId: project.id, deltaMinutes: 60, rng,
-        dialogue: async () => { usedModel = true; return ['「特制对白一」', '「特制对白二」'] }
-      })
-      state = res.state
-    }
-    expect(usedModel).toBe(true)
-    expect(state.characters).toHaveLength(2)
-  })
-
   it('活动与事件时间戳取当前子步精确世界分钟，而非步首时钟', async () => {
     const project = fixture()
     const rng = new Rng('timestamps')

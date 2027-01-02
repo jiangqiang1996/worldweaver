@@ -26,15 +26,20 @@ export const api = {
   },
   providers: {
     get: () => unwrap(window.worldweaver.providers.get()),
+    catalog: () => unwrap(window.worldweaver.providers.catalog()),
     // Vue 响应式代理无法被 Electron 结构化克隆；统一序列化为纯 JSON 后再跨 IPC 传递
     save: (payload: ProviderInput) =>
       unwrap(window.worldweaver.providers.save(JSON.parse(JSON.stringify(payload)) as ProviderInput)),
     delete: (id: string) => unwrap(window.worldweaver.providers.delete({ id })),
     setEnabled: (id: string, enabled: boolean) => unwrap(window.worldweaver.providers.setEnabled({ id, enabled })),
     discoverModels: (providerId: string) => unwrap(window.worldweaver.providers.discoverModels({ providerId })),
+    listModels: () => unwrap(window.worldweaver.providers.listModels()),
     setDefaultModel: (defaultModelId: string | null) => unwrap(window.worldweaver.providers.setDefaultModel({ defaultModelId })),
     setGenerationDefaults: (payload: { temperature?: number; maxTokens?: number }) =>
-      unwrap(window.worldweaver.providers.setGenerationDefaults(payload))
+      unwrap(window.worldweaver.providers.setGenerationDefaults(payload)),
+    getBindings: () => unwrap(window.worldweaver.providers.getBindings()),
+    saveBindings: (payload: import('../shared/provider').ModelBindingsPatch) =>
+      unwrap(window.worldweaver.providers.saveBindings(JSON.parse(JSON.stringify(payload))))
   },
   worlds: {
     list: () => unwrap(window.worldweaver.worlds.list()),
@@ -71,7 +76,15 @@ export const api = {
       unwrap(window.worldweaver.assistant.abort(payload)),
     history: (payload: Parameters<WorldWeaverApi['assistant']['history']>[0]) => unwrap(window.worldweaver.assistant.history(payload)),
     newSession: (payload: Parameters<WorldWeaverApi['assistant']['newSession']>[0]) => unwrap(window.worldweaver.assistant.newSession(payload)),
-    webSearch: (payload: Parameters<WorldWeaverApi['assistant']['webSearch']>[0]) => unwrap(window.worldweaver.assistant.webSearch(payload))
+    webSearch: (payload: Parameters<WorldWeaverApi['assistant']['webSearch']>[0]) => unwrap(window.worldweaver.assistant.webSearch(payload)),
+    sessions: (payload: Parameters<WorldWeaverApi['assistant']['sessions']>[0]) => unwrap(window.worldweaver.assistant.sessions(payload)),
+    switchSession: (payload: Parameters<WorldWeaverApi['assistant']['switchSession']>[0]) => unwrap(window.worldweaver.assistant.switchSession(payload)),
+    deleteSession: (payload: Parameters<WorldWeaverApi['assistant']['deleteSession']>[0]) => unwrap(window.worldweaver.assistant.deleteSession(payload)),
+    setSessionModel: (payload: Parameters<WorldWeaverApi['assistant']['setSessionModel']>[0]) => unwrap(window.worldweaver.assistant.setSessionModel(payload)),
+    setSessionThinking: (payload: Parameters<WorldWeaverApi['assistant']['setSessionThinking']>[0]) => unwrap(window.worldweaver.assistant.setSessionThinking(payload)),
+    context: (payload: Parameters<WorldWeaverApi['assistant']['context']>[0]) => unwrap(window.worldweaver.assistant.context(payload)),
+    deleteMessage: (payload: Parameters<WorldWeaverApi['assistant']['deleteMessage']>[0]) => unwrap(window.worldweaver.assistant.deleteMessage(payload)),
+    truncateFrom: (payload: Parameters<WorldWeaverApi['assistant']['truncateFrom']>[0]) => unwrap(window.worldweaver.assistant.truncateFrom(payload))
   },
   live: {
     start: (worldId: string, speed?: number) => unwrap(window.worldweaver.live.start({ worldId, speed })),

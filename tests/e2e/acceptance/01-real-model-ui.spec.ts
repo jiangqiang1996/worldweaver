@@ -81,7 +81,7 @@ test.describe.serial('真实模型 E2E 验收：渲染层 ↔ IPC ↔ 模型网�
     expect(parsedIpc[1].fields.name).toContain('沈砚')
 
     await page.getByRole('button', { name: '解析为角色档案' }).click()
-    await expect(page.getByText('已解析 2 个角色')).toBeVisible({ timeout: 90_000 })
+    await expect(page.getByText('已解析 2 个角色')).toBeVisible({ timeout: 180_000 })
     await expect(page.getByPlaceholder('外貌')).toHaveValue(/朱砂/)
 
     await page.getByRole('button', { name: '下一步' }).click()

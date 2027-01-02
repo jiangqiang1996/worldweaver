@@ -31,7 +31,7 @@ test('侧栏导航过滤、多供应商与自定义模型管理、密钥加密�
 
   // 自定义供应商 + 自定义模型 + 加密密钥
   await page.getByTestId('provider-add').click()
-  await page.getByText('自定义供应商', { exact: true }).click()
+  await page.getByTestId('provider-source-custom').click()
   await field('provider-form-id').fill('e2e-vendor')
   await field('provider-form-name').fill('E2E Vendor')
   await field('provider-form-baseURL').fill('http://127.0.0.1:1/v1')
@@ -63,10 +63,10 @@ test('侧栏导航过滤、多供应商与自定义模型管理、密钥加密�
 
   // 目录预设添加第二个供应商
   await page.getByTestId('provider-add').click()
-  await page.getByText('官方目录预设', { exact: true }).click()
-  await page.getByRole('button', { name: /硅基流动 SiliconFlow/ }).click()
+  await page.getByTestId('provider-source-catalog').click()
+  await page.getByRole('button', { name: /^Anthropic/ }).click()
   await page.getByTestId('provider-form-save').click()
-  await expect(page.getByTestId('provider-card-siliconflow')).toBeVisible()
+  await expect(page.getByTestId('provider-card-anthropic')).toBeVisible()
 
   // 默认模型页可切换默认模型
   await page.getByTestId('settings-nav-binding').click()
@@ -95,7 +95,7 @@ test('从远端 /models 自动发现模型并批量加入供应商', async () =>
   const port = (server.address() as { port: number }).port
   try {
     await page.getByTestId('provider-add').click()
-    await page.getByText('自定义供应商', { exact: true }).click()
+    await page.getByTestId('provider-source-custom').click()
     await field('provider-form-id').fill('discover-gw')
     await field('provider-form-name').fill('Discover GW')
     await field('provider-form-baseURL').fill(`http://127.0.0.1:${port}/v1`)

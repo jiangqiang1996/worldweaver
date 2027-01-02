@@ -4,11 +4,11 @@
 import { z } from 'zod'
 import { createDshClient, normalizeBaseUrl, type DshClient } from './dsh-harness'
 import {
-  DEFAULTS, readStoredSettings,
-  toModelSettings, toPublicSettings, discoverModelsForProvider,
+  DEFAULTS, readStoredSettings, readBindings, resolveAgentBinding, resolveEffectiveProvider,
+  toModelSettings, toProvider, toPublicSettings, discoverModelsForProvider,
   type ModelSettings, type PublicModelSettings, type ProviderTestResult
 } from './provider-store'
-import { chatCompletionsUrl, isLoopbackEndpoint, type ProviderApi } from '../../shared/provider'
+import { chatCompletionsUrl, isLoopbackEndpoint, modelRef, type ProviderApi, type ProviderModel } from '../../shared/provider'
 import {
   ActorDecisionsSchema, NarratorResultSchema, DivineAnalysisSchema,
   WorldSettingSchema, type Character, type Faction, type Item, type PowerSystem, type Region
@@ -64,6 +64,7 @@ export interface GenerateJsonOptions<T> {
   temperature?: number
   maxTokens?: number
   timeoutMs?: number
+  retryOnTimeout?: boolean
 }
 
 export interface ModelGateway {
@@ -183,8 +184,8 @@ async function completeDirect(prompt: string, opts: CompletionOptions, settings:
       return { text, tokens }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
-      // 仅对限流/5xx/连接中断退避重试；超时默认快速降级，仅显式允许时再重试一次
-      const transient = looksRateLimited(msg) || /HTTP 5\d\d|fetch failed/i.test(msg)
+      // 仅对限流/5xx/连接中断/上游截断响应退避重试；超时默认快速降级，仅显式允许时再重试一次
+      const transient = looksRateLimited(msg) || /HTTP 5\d\d|fetch failed|Unexpected end of JSON input|Unexpected token/i.test(msg)
         || (opts.retryOnTimeout === true && /aborted|timeout/i.test(msg))
       if (attempt === 1 || !transient) throw err
       await new Promise((r) => setTimeout(r, looksRateLimited(msg) ? 3000 : 1200))
@@ -193,7 +194,7 @@ async function completeDirect(prompt: string, opts: CompletionOptions, settings:
   throw new Error('模型请求失败')
 }
 
-function createGateway(settings: ModelSettings): ModelGateway {
+export function createGateway(settings: ModelSettings): ModelGateway {
   let dsh: DshClient | null = null
   let dshInit: Promise<DshClient | null> | null = null
   const api: ProviderApi = settings.api ?? 'openai-completions'
@@ -264,10 +265,9 @@ function createGateway(settings: ModelSettings): ModelGateway {
         return { text, tokens: body.usage?.total_tokens ?? 0 }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
-        // 429 / 5xx / 超时等瞬时故障做一次退避重试；确定性错误（4xx）立即降级
-        // 仅对限流/5xx/连接中断退避重试；超时默认快速降级，仅显式允许时再重试一次
-      const transient = looksRateLimited(msg) || /HTTP 5\d\d|fetch failed/i.test(msg)
-        || (opts.retryOnTimeout === true && /aborted|timeout/i.test(msg))
+        // 仅对限流/5xx/连接中断/上游截断响应退避重试；超时默认快速降级，仅显式允许时再重试一次
+        const transient = looksRateLimited(msg) || /HTTP 5\d\d|fetch failed|Unexpected end of JSON input|Unexpected token/i.test(msg)
+          || (opts.retryOnTimeout === true && /aborted|timeout/i.test(msg))
         if (attempt === 1 || !transient) throw err
         await new Promise((r) => setTimeout(r, looksRateLimited(msg) ? 3000 : 1200))
       }
@@ -329,7 +329,8 @@ function createGateway(settings: ModelSettings): ModelGateway {
         system,
         temperature: opts.temperature ?? settings.temperature ?? DEFAULTS.temperature ?? 0.8,
         maxTokens: opts.maxTokens,
-        ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {})
+        ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+        ...(opts.retryOnTimeout !== undefined ? { retryOnTimeout: opts.retryOnTimeout } : {})
       })
       if (!out) return null
       const parsed = extractJsonObject(out.text)
@@ -366,14 +367,18 @@ function createGateway(settings: ModelSettings): ModelGateway {
         }
       }
       // 推理型模型会先输出思考内容，maxTokens 过小会导致正文为空；留足 256 token。
-      const out = await complete('请只回复 JSON：{"ok":true}', { system: '仅输出 JSON。', maxTokens: 256, temperature: 0 })
+      const out = await complete('请只回复 JSON：{"ok":true}', { system: '仅输出 JSON。', maxTokens: 600, temperature: 0, timeoutMs: 90_000 })
       if (!out || !out.text.includes('"ok":true')) {
         return { ok: false, message: '模型连接失败，请检查端点、模型名与密钥', models }
       }
       return { ok: true, message: `连接成功（${settings.model}${settings.apiKey ? '' : ' · 免密端点'}）`, models }
     },
     async dispose() {
-      await dsh?.dispose().catch(() => undefined)
+      if (dsh) {
+        try { await dsh.dispose() } catch (err) {
+          console.warn('[model-gateway] 释放 dsh 客户端失败:', err instanceof Error ? err.message : String(err))
+        }
+      }
       dsh = null
       dshInit = null
     }
@@ -405,6 +410,89 @@ export async function refreshGateway(): Promise<ModelGateway> {
   return gateway
 }
 
+/** 解析代理（助手 / 神谕 / character:<id>）的专属模型设置。
+ *  未绑定时回落到全局生效配置；真实模型测试环境变量优先。每个角色独立 Agent 用此装配 dsh 客户端。 */
+export async function getAgentModelSettings(agentId?: string, explicitModelRef?: string | null): Promise<{
+  settings: ModelSettings
+  modelId: string
+  providerId: string
+  temperature?: number
+  thinkingLevel?: string
+  owned: boolean
+}> {
+  const [stored, bindings, env] = await Promise.all([readStoredSettings(), readBindings(), getModelSettings()])
+  const agentBinding = agentId ? resolveAgentBinding(stored, bindings, agentId) : null
+  const eff = agentBinding ?? resolveEffectiveProvider(stored)
+  let provider = eff?.provider
+  let model: ProviderModel | undefined = eff?.model
+  let modelId = eff ? modelRef(eff.provider.id, eff.model.id) : null
+  if (explicitModelRef) {
+    const idx = explicitModelRef.indexOf(':')
+    if (idx > 0) {
+      const pid = explicitModelRef.slice(0, idx)
+      const mid = explicitModelRef.slice(idx + 1)
+      const p = stored.providers.find(x => x.id === pid && x.enabled)
+      const m = p?.models.find(x => x.id === mid)
+      if (p && m) { provider = p; model = m; modelId = explicitModelRef }
+    }
+  }
+  const fallback = { ...DEFAULTS, apiKey: '' }
+  if (!provider || !model || !modelId) {
+    return {
+      settings: fallback,
+      modelId: env.model || '',
+      providerId: 'deepseek',
+      owned: !env.model
+    }
+  }
+  const caps = provider.modelOverrides?.[model.id]
+  const base: ModelSettings = {
+    provider: provider.id,
+    baseURL: provider.baseURL,
+    apiKey: toProvider(provider).apiKey,
+    model: model.id,
+    api: model.api ?? provider.api,
+    ...(provider.headers ? { headers: provider.headers } : {}),
+    temperature: stored.temperature,
+    maxTokens: caps?.maxTokens ?? stored.maxTokens
+  }
+  const settings: ModelSettings = env.baseURL && env.model ? { ...base, ...env } : base
+  const sameAsGlobal = modelId === modelRef(currentSettingsCache.provider, currentSettingsCache.model)
+    && settings.baseURL === currentSettingsCache.baseURL
+    && settings.apiKey === currentSettingsCache.apiKey
+    && (settings.api ?? 'openai-completions') === (currentSettingsCache.api ?? 'openai-completions')
+  return {
+    settings,
+    modelId: model.id,
+    providerId: provider.id,
+    ...(agentBinding?.temperature !== undefined ? { temperature: agentBinding.temperature } : {}),
+    ...(agentBinding?.thinkingLevel !== undefined ? { thinkingLevel: agentBinding.thinkingLevel } : {}),
+    owned: !sameAsGlobal
+  }
+}
+
+/** 按代理 ID（助手 / 神谕 / character:<id>）或显式模型引用解析其专属网关；
+ *  未绑定时回落到全局生效网关。用于会话级模型切换与每个角色独立 Agent 的模型装配。 */
+export async function getGatewayForAgent(agentId?: string, explicitModelRef?: string | null): Promise<{
+  gateway: ModelGateway
+  modelId: string
+  providerId: string
+  temperature?: number
+  thinkingLevel?: string
+  owned: boolean
+}> {
+  const resolved = await getAgentModelSettings(agentId, explicitModelRef)
+  const useGlobal = resolved.modelId !== '' && !resolved.owned
+  return {
+    gateway: useGlobal ? getGateway() : createGateway(resolved.settings),
+    modelId: resolved.modelId,
+    providerId: resolved.providerId,
+    ...(resolved.temperature !== undefined ? { temperature: resolved.temperature } : {}),
+    ...(resolved.thinkingLevel !== undefined ? { thinkingLevel: resolved.thinkingLevel } : {}),
+    owned: !useGlobal
+  }
+}
+
 export function createModelPort(gw: ModelGateway): ModelPort {
   return {
     async decideActions(ctx: ActionContext) {
@@ -421,7 +509,8 @@ export function createModelPort(gw: ModelGateway): ModelPort {
         prompt,
         schema: ActorDecisionsSchema,
         temperature: resolveAgentTemperature(ctx.actors.map((a) => a.temperature), gw.defaultTemperature),
-        maxTokens: 900
+        maxTokens: 1200,
+        timeoutMs: 120_000
       })
       if (!out) return null
       return { proposals: out.data.proposals, tokens: out.tokens }
@@ -445,9 +534,11 @@ export function createModelPort(gw: ModelGateway): ModelPort {
           req.participants.map((p) => p.agent?.temperature),
           gw.defaultTemperature
         ),
-        maxTokens: 1100
+        maxTokens: 2200,
+        timeoutMs: 120_000,
+        retryOnTimeout: true
       })
-      if (out) return { ...out.data, tokens: out.tokens }
+      if (out && out.data.narrative.length > 0) return { ...out.data, tokens: out.tokens }
       return null
     },
     /**
@@ -521,7 +612,9 @@ export async function parseCharacterWithModel(
     system: '你是角色档案解析器。只从用户原文抽取信息，不得编造原文没有的字段；只输出 JSON。',
     prompt: `请从下面的一段话中抽取角色字段，输出 JSON：{"name":"","gender":"","age":0,"appearance":"","identity":"","lifespanYears":0,"personality":[],"mindset":"","moral":"good|neutral|evil","goals":[]}。年龄与寿元输出数字，缺失字段省略；mindset 描述原文明确写出的内心想法/心性倾向，moral 仅在原文明显表达善恶倾向时给出。\n\n原文：${raw}`,
     temperature: 0,
-    maxTokens: 400
+    maxTokens: 1200,
+    timeoutMs: 90_000,
+    retryOnTimeout: true
   })
   if (!out) return { fields: fallback, usedModel: false }
   const d = out.data
@@ -728,7 +821,9 @@ export async function parseWorldDraftWithModel(
     prompt,
     system: '你是严谨的世界设定解析引擎，只输出合法 JSON 对象，不要 Markdown 代码围栏或解释。',
     temperature: 0.2,
-    maxTokens: 3200
+    maxTokens: 6000,
+    timeoutMs: 180_000,
+    retryOnTimeout: true
   })
   if (!out) return { draft: currentDraft ?? fallback, usedModel: false }
   try {

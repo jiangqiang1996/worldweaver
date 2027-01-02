@@ -5,7 +5,6 @@ import type { StateChange, WorldState } from '../schema'
 
 export const STATE_COLLECTIONS = ['characters', 'factions', 'regions', 'powerSystems', 'items'] as const
 export const STATE_ROOTS = [...STATE_COLLECTIONS, 'rules'] as const
-export type StateRoot = (typeof STATE_ROOTS)[number]
 
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
 

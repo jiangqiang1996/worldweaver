@@ -3,6 +3,7 @@ import { createProject } from '../../src/shared/engine/world'
 import { defaultSetting, sampleCharacterTexts } from '../../src/shared/engine/defaults'
 import { deriveYearRng } from '../../src/shared/rng'
 import { simulateYear, type ModelPort } from '../../src/shared/engine/simulate'
+import { buildCharacterContext } from '../../src/shared/engine/character-agent'
 import { parseCharacterText } from '../../src/shared/engine/character-parse'
 import { WorldStateSchema, type SimulationConfig, type WorldState } from '../../src/shared/schema'
 
@@ -97,5 +98,30 @@ describe('年度模拟自动暂停信号与确定性', () => {
     const crossYear = await simulateYear({ ...input(state, config), skipActionAndCollision: true })
     expect(crossYear.events.filter((e) => e.type === 'encounter' || e.type === 'conflict')).toEqual([])
     expect(crossYear.state.rules).toEqual(regular.state.rules)
+  })
+
+  it('AI-only 平静年份没有重大事件时仍由叙事代理润色当年最重要的事件', async () => {
+    const { state, config } = fixture()
+    const ids = state.characters.filter((c) => c.state.alive && c.agent.enabled).map((c) => c.id)
+    const narrated: string[] = []
+    const model: ModelPort = {
+      decideActions: async () => ({
+        proposals: ids.map((characterId) => ({ characterId, action: 'rest', text: '静心调息' })),
+        tokens: 10
+      }),
+      narrate: async (req) => {
+        narrated.push(req.title)
+        return { title: '静岁记', summary: '诸人各安其位', narrative: '这一年山风缓慢，诸人各守本心，静待来日机缘。', tokens: 20 }
+      }
+    }
+    const res = await simulateYear({
+      ...input(state, config, START + 1, model),
+      requireCharacterAgents: true,
+      buildCharacterContexts: (s, evs, list, year) => list.map((id) => buildCharacterContext(s, evs, id, year, config.narrativeStyle))
+    })
+    expect(res.events.every((e) => e.importance < 3)).toBe(true)
+    expect(narrated.length).toBeGreaterThan(0)
+    expect(res.events.some((e) => e.narrative === '这一年山风缓慢，诸人各守本心，静待来日机缘。')).toBe(true)
+    expect(res.tokensUsed).toBeGreaterThanOrEqual(30)
   })
 })

@@ -81,7 +81,7 @@ function makeCharacters(): Character[] {
       personality: ['沉稳', '重情义'], goals: [{ text: '精进修为', priority: 1 }],
       abilities: { powerSystemId: 'ps_1', path: '剑道', realmIndex: 2, skills: ['御剑术'] },
       affiliationId: 'f_1', locationRegionId: 'r_1', inventoryItemIds: ['i_1'],
-      relations: { c_2: { affinity: 30, trust: 20, label: '同门' }, c_3: { affinity: -40, trust: -20, label: '仇敌' } },
+      relations: { c_2: { affinity: 30, trust: 20, label: '同门', met: true }, c_3: { affinity: -40, trust: -20, label: '仇敌', met: true } },
       state: { alive: true, lifespanYears: 500, tags: [] }, agent: { enabled: true, importance: 'major' }
     }),
     base({
@@ -90,7 +90,7 @@ function makeCharacters(): Character[] {
       personality: ['活泼', '机灵'], goals: [{ text: '筑基成功', priority: 1 }],
       abilities: { powerSystemId: 'ps_1', path: '剑道', realmIndex: 1, skills: ['治疗术'] },
       affiliationId: 'f_1', locationRegionId: 'r_1', inventoryItemIds: ['i_3'],
-      relations: { c_1: { affinity: 30, trust: 25, label: '师兄' } },
+      relations: { c_1: { affinity: 30, trust: 25, label: '师兄', met: true } },
       state: { alive: true, lifespanYears: 500, tags: [] }, agent: { enabled: true, importance: 'normal' }
     }),
     base({
@@ -99,7 +99,7 @@ function makeCharacters(): Character[] {
       personality: ['凶狠', '好斗'], goals: [{ text: '踏平青云宗', priority: 1 }],
       abilities: { powerSystemId: 'ps_1', path: '血刀', realmIndex: 2, skills: ['血刀斩'] },
       affiliationId: 'f_2', locationRegionId: 'r_1', inventoryItemIds: ['i_2'],
-      relations: { c_1: { affinity: -40, trust: -20, label: '仇敌' }, c_2: { affinity: -30, trust: -10 } },
+      relations: { c_1: { affinity: -40, trust: -20, label: '仇敌', met: true }, c_2: { affinity: -30, trust: -10, met: true } },
       state: { alive: true, lifespanYears: 500, tags: [] }, agent: { enabled: true, importance: 'major' }
     })
   ]

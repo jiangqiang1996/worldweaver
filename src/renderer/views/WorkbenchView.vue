@@ -16,6 +16,13 @@
         <n-button size="small" type="primary" :disabled="store.isRunning" @click="stepYear">单步 +1 年</n-button>
         <n-button size="small" :disabled="store.isRunning" @click="runYears(5)">快进 5 年</n-button>
         <n-button v-if="store.isRunning" size="small" @click="store.cancel()">取消快进</n-button>
+        <n-button
+          size="small"
+          :type="store.autoEvolve ? 'warning' : 'primary'"
+          :disabled="store.isRunning"
+          data-testid="auto-evolve-toggle"
+          @click="onToggleAuto"
+        >{{ store.autoEvolve ? '停止演化' : '自动演化' }}</n-button>
         <span class="wb-status ww-num" style="margin: 0 6px">种子 {{ bundle.project.config.seed }} · 重演 {{ bundle.project.config.rerollCount }} · Token {{ bundle.project.stats.totalTokens }}</span>
         <n-button size="small" quaternary @click="toggleTheme">{{ store.theme === 'dark' ? '浅色' : '深色' }}</n-button>
         <n-button size="small" quaternary @click="router.push('/settings')">设置</n-button>
@@ -36,30 +43,36 @@
         <div class="nav-item" :class="{ active: activeNav === 'story' }" @click="openCenter('story')">
           <span class="nav-num">02</span>编年故事
         </div>
+        <div class="nav-item" :class="{ active: activeNav === 'relations' }" @click="activeNav = 'relations'">
+          <span class="nav-num">03</span>关系网<span class="nav-count">{{ snapshotState.characters.length }}</span>
+        </div>
+        <div class="nav-item" :class="{ active: activeNav === 'evolution' }" @click="activeNav = 'evolution'">
+          <span class="nav-num">04</span>自我演化
+        </div>
 
         <div class="wb-left-group" style="margin-top: 10px">档案</div>
         <div class="nav-item" :class="{ active: activeNav === 'characters' }" @click="activeNav = 'characters'">
-          <span class="nav-num">03</span>角色<span class="nav-count">{{ snapshotState.characters.length }}</span>
+          <span class="nav-num">05</span>角色<span class="nav-count">{{ snapshotState.characters.length }}</span>
         </div>
         <div class="nav-item" :class="{ active: activeNav === 'factions' }" @click="activeNav = 'factions'">
-          <span class="nav-num">04</span>势力<span class="nav-count">{{ snapshotState.factions.length }}</span>
+          <span class="nav-num">06</span>势力<span class="nav-count">{{ snapshotState.factions.length }}</span>
         </div>
         <div class="nav-item" :class="{ active: activeNav === 'powerSystems' }" @click="activeNav = 'powerSystems'">
-          <span class="nav-num">05</span>体系<span class="nav-count">{{ snapshotState.powerSystems.length }}</span>
+          <span class="nav-num">07</span>体系<span class="nav-count">{{ snapshotState.powerSystems.length }}</span>
         </div>
         <div class="nav-item" :class="{ active: activeNav === 'items' }" @click="activeNav = 'items'">
-          <span class="nav-num">06</span>宝物<span class="nav-count">{{ snapshotState.items.length }}</span>
+          <span class="nav-num">08</span>宝物<span class="nav-count">{{ snapshotState.items.length }}</span>
         </div>
         <div class="nav-item" :class="{ active: activeNav === 'regions' }" @click="activeNav = 'regions'">
-          <span class="nav-num">07</span>区域<span class="nav-count">{{ snapshotState.regions.length }}</span>
+          <span class="nav-num">09</span>区域<span class="nav-count">{{ snapshotState.regions.length }}</span>
         </div>
 
         <div class="wb-left-group" style="margin-top: 10px">记录</div>
         <div class="nav-item" :class="{ active: activeNav === 'divine' }" @click="activeNav = 'divine'">
-          <span class="nav-num">08</span>神谕<span class="nav-count">{{ bundle.commands.length }}</span>
+          <span class="nav-num">10</span>神谕<span class="nav-count">{{ bundle.commands.length }}</span>
         </div>
         <div class="nav-item" :class="{ active: activeNav === 'debug' }" @click="activeNav = 'debug'">
-          <span class="nav-num">09</span>调试
+          <span class="nav-num">11</span>调试
         </div>
 
         <div class="wb-left-group" style="margin-top: 10px">输出</div>
@@ -75,6 +88,31 @@
           @start="onLiveStart"
           @pause="onLivePause"
           @speed="onLiveSpeed"
+        />
+        <RelationNetworkView
+          v-else-if="activeNav === 'relations'"
+          :state="snapshotState"
+          :events="bundle.events"
+          :frontier="bundle.project.frontier"
+          :disabled="presetDisabled"
+          @divine="onPresetDivine"
+          @inspect-event="onInspectEvent"
+        />
+        <EvolutionView
+          v-else-if="activeNav === 'evolution'"
+          :state="snapshotState"
+          :events="bundle.events"
+          :start-year="bundle.project.startYear"
+          :frontier="bundle.project.frontier"
+          :auto-running="store.autoEvolve"
+          :auto-interval-ms="store.autoIntervalMs"
+          :intensity="bundle.project.config.evolutionIntensity"
+          :disabled="store.isRunning"
+          @toggle-auto="onToggleAuto"
+          @interval="onAutoInterval"
+          @intensity="onIntensityChange"
+          @open-relations="activeNav = 'relations'"
+          @inspect-event="onInspectEvent"
         />
         <template v-else>
           <div class="center-bar" v-if="activeNav === 'story'">
@@ -424,6 +462,8 @@ import { useMessage } from 'naive-ui'
 import TimelineBar from '../components/TimelineBar.vue'
 import CodeMirrorEditor from '../components/CodeMirrorEditor.vue'
 import LiveWorldView from '../components/LiveWorldView.vue'
+import RelationNetworkView from '../components/RelationNetworkView.vue'
+import EvolutionView from '../components/EvolutionView.vue'
 import ChatPanel from '../components/chat/ChatPanel.vue'
 import { api } from '../api'
 import { useWorldStore } from '../stores/world'
@@ -435,7 +475,7 @@ const router = useRouter()
 const store = useWorldStore()
 const message = useMessage()
 
-const activeNav = ref<'live' | 'story' | 'characters' | 'factions' | 'powerSystems' | 'items' | 'regions' | 'divine' | 'debug'>('live')
+const activeNav = ref<'live' | 'story' | 'relations' | 'evolution' | 'characters' | 'factions' | 'powerSystems' | 'items' | 'regions' | 'divine' | 'debug'>('live')
 const centerTab = ref<'story' | 'chronicle' | 'changes'>('story')
 const search = ref('')
 const minImportance = ref(1)
@@ -580,7 +620,10 @@ function onKeydown(e: KeyboardEvent) {
   }
 }
 onMounted(() => window.addEventListener('keydown', onKeydown))
-onUnmounted(() => window.removeEventListener('keydown', onKeydown))
+onUnmounted(() => {
+  window.removeEventListener('keydown', onKeydown)
+  store.stopAutoEvolve()
+})
 
 function openCenter(tab: 'story' | 'chronicle' | 'changes') {
   centerTab.value = tab
@@ -685,9 +728,43 @@ const filteredArchive = computed(() => archiveList.value.filter(a =>
 
 const navLabel = computed(() => ({
   characters: '角色档案', factions: '势力档案', powerSystems: '修炼体系', items: '宝物谱',
-  regions: '区域志', divine: '神谕记录', debug: '调试面板', story: '编年故事', live: '实时舆图'
+  regions: '区域志', divine: '神谕记录', debug: '调试面板', story: '编年故事', live: '实时舆图',
+  relations: '关系网', evolution: '自我演化'
 }[activeNav.value]))
+const presetDisabled = computed(() =>
+  store.isRunning || !!store.liveFrame?.running || (!!bundle.value && viewYear.value < bundle.value.project.frontier)
+)
 const canReroll = computed(() => !!bundle.value && bundle.value.project.frontier > bundle.value.project.startYear && !store.isRunning)
+
+function onToggleAuto() {
+  if (store.autoEvolve) store.stopAutoEvolve('已停止自我演化')
+  else store.startAutoEvolve()
+}
+function onAutoInterval(ms: number) {
+  const wasRunning = store.autoEvolve
+  store.autoIntervalMs = ms
+  if (wasRunning) {
+    store.stopAutoEvolve()
+    store.startAutoEvolve(ms)
+  }
+}
+async function onIntensityChange(value: string) {
+  try {
+    await store.updateConfig({ evolutionIntensity: value as 'conservative' | 'balanced' | 'radical' })
+    message.success(`演化强度已调整为「${{ conservative: '保守', balanced: '均衡', radical: '激进' }[value] ?? value}」`)
+  } catch (e) { message.error(String(e)) }
+}
+async function onPresetDivine(text: string) {
+  const res = await store.divine(text)
+  if (res?.applied) message.success('神谕已权威生效，关系已结算')
+}
+function onInspectEvent(id: string) {
+  const e = bundle.value?.events.find(x => x.id === id)
+  if (!e) return
+  activeNav.value = 'story'
+  centerTab.value = 'story'
+  selectEvent(e)
+}
 const canEditSelectedCharacter = computed(() =>
   !!selectedEntity.value && selectedEntity.value.kind === 'character' && !selectedEntity.value.dead &&
   !!bundle.value && viewYear.value >= bundle.value.project.frontier && !store.isRunning && !store.liveFrame?.running

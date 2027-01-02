@@ -9,7 +9,7 @@ import { createProject } from '../../shared/engine/world'
 import { simulateYear, type PendingDivine } from '../../shared/engine/simulate'
 import { executeDivine } from '../../shared/engine/divine'
 import { canRewind, budgetPause, truncateEventsToYear, truncateCommandsToYear, nextReroll, assertHistoryPreserved } from '../../shared/engine/timeline'
-import { advanceLive, initLiveState, toLiveView, type DialogueContext, type LiveState, type LiveView } from '../../shared/engine/live'
+import { advanceLive, initLiveState, toLiveView, type LiveState, type LiveView } from '../../shared/engine/live'
 import { deriveYearRng, Rng } from '../../shared/rng'
 import { computeIdWatermark, createIdGenerator } from '../../shared/ids'
 import { hashState } from '../../shared/hash'
@@ -23,8 +23,12 @@ import {
 } from '../storage/workspace'
 import {
   getGateway, refreshGateway, createModelPort, parseCharacterWithModel, parseWorldDraftWithModel,
-  resolveAgentTemperature, type ModelGateway
+  type ModelGateway
 } from '../agent/model-gateway'
+import {
+  CharacterAgentRegistry, buildCharacterContext, createCharacterAgentPort, decideAllCharacters
+} from '../agent/character-agent'
+import type { ModelPort } from '../../shared/engine/simulate'
 import type { WorldDraft } from '../../shared/engine/world-parse'
 import type { McpStatusPush } from '../mcp/settings'
 
@@ -33,6 +37,9 @@ export type PushEvent =
   | { type: 'world:updated'; worldId: string; reason: string; message?: string }
   | { type: 'assistant:chunk'; scope: 'global' | 'project'; worldId?: string; sessionId: string; messageId: string; text: string }
   | { type: 'assistant:done'; scope: 'global' | 'project'; worldId?: string; sessionId: string; messageId: string }
+  | { type: 'assistant:status'; scope: 'global' | 'project'; worldId?: string; sessionId: string; state: 'idle' | 'sending' | 'streaming' | 'aborted' | 'error'; messageId?: string }
+  | { type: 'assistant:usage'; scope: 'global' | 'project'; worldId?: string; sessionId: string; tokens: number; totalTokens: number; modelId?: string }
+  | { type: 'assistant:sessions'; scope: 'global' | 'project'; worldId?: string; sessionId: string }
   | {
       type: 'sim:progress'
       worldId: string
@@ -80,7 +87,6 @@ interface LiveRuntime {
   dirty: boolean
   dialogueTokens: number
   dialogueCalls: number
-  dialogueCallsThisTick: number
   busy: boolean
   /** 正在执行的 tick；停止实时模拟时须等待其完成，避免最后一个 tick 的事件丢失。 */
   ticking?: Promise<void>
@@ -104,8 +110,38 @@ export interface ChronicleExportOptions {
 export class SimulationOrchestrator {
   private readonly runs = new Map<string, ActiveRun>()
   private readonly lives = new Map<string, LiveRuntime>()
+  private readonly characterAgents = new CharacterAgentRegistry()
   private lockRelease: (() => Promise<void>) | null = null
   private readonly emit: (event: PushEvent) => void
+
+  /** AI-only 门禁：生产运行与真实模型验收车道强制每个角色行为来自其独立 Agent；
+   *  离线确定性测试车道（NODE_ENV=test 且未显式开启）保留规则基线以验算业务不变式。 */
+  private get requireAgents(): boolean {
+    return process.env.WORLDWEAVER_REQUIRE_CHARACTER_AGENTS === '1' || process.env.NODE_ENV !== 'test'
+  }
+
+  /** 年度模拟模型端口：角色行动逐角色调用其独立 dsh agent，叙事/神谕分析仍走全局网关。 */
+  private agentModelPort(gw: ModelGateway): ModelPort {
+    const base = createModelPort(gw)
+    return {
+      ...base,
+      decideActions: async (ctx) => {
+        if (!ctx.characterContexts?.length) return base.decideActions?.(ctx) ?? null
+        const out = await decideAllCharacters(this.characterAgents, ctx.characterContexts)
+        return { proposals: out.proposals, tokens: out.tokens }
+      }
+    }
+  }
+
+  private characterContextBuilder(narrativeStyle: string) {
+    return (state: Parameters<typeof buildCharacterContext>[0], history: Parameters<typeof buildCharacterContext>[1], ids: string[], year: number) =>
+      ids.map(id => buildCharacterContext(state, history, id, year, narrativeStyle))
+  }
+
+  /** 按角色模型绑定变更时释放并重建对应 Agent 实例。 */
+  async invalidateCharacterAgents(characterId?: string): Promise<void> {
+    await this.characterAgents.invalidate(characterId)
+  }
 
   constructor(private readonly root: string, emit: (event: PushEvent) => void) {
     this.emit = emit
@@ -120,6 +156,7 @@ export class SimulationOrchestrator {
   async dispose(): Promise<void> {
     for (const run of this.runs.values()) run.cancelRequested = true
     for (const worldId of [...this.lives.keys()]) await this.stopLive(worldId)
+    await this.characterAgents.dispose()
     await this.lockRelease?.()
     this.lockRelease = null
   }
@@ -290,46 +327,6 @@ export class SimulationOrchestrator {
     this.emit({ type: 'live:frame', worldId: rt.worldId, frame: this.liveFrame(rt) })
   }
 
-  private dialogueProvider(rt: LiveRuntime): (ctx: DialogueContext) => Promise<string[] | null> {
-    const gw = getGateway()
-    if (!gw) return async () => null
-    return async (ctx) => {
-      // 单个 100ms tick 最多 2 次真实模型对白，避免高倍速下请求堆积与限流
-      if (rt.dialogueCallsThisTick >= 2) return null
-      rt.dialogueCallsThisTick += 1
-      const prompt = [
-        '你是世界模拟器中的对白生成器。为即将相遇的两位角色各写 1 句符合其性格、身份与当前关系的中文对白，可补 1 句简短旁白。',
-        '只输出 JSON 字符串数组，例如 ["「……」","「……」"]，不要任何解释。',
-        `世界基调：${rt.project.config.narrativeStyle}｜地点：${ctx.regionName}｜时间：${ctx.dateLabel}`,
-        `话题：${ctx.topic}｜好感度：${ctx.affinity}${ctx.sameFaction ? '｜同门' : ''}`,
-        `角色甲：${ctx.a.name}｜${ctx.a.definitionRaw || ctx.a.profile.identity || ''}｜性格：${ctx.a.personality.join('、') || '未定'}｜内心：${ctx.a.mindset || '未定'}（${ctx.a.moral ?? '中立'}）`,
-        `角色乙：${ctx.b.name}｜${ctx.b.definitionRaw || ctx.b.profile.identity || ''}｜性格：${ctx.b.personality.join('、') || '未定'}｜内心：${ctx.b.mindset || '未定'}（${ctx.b.moral ?? '中立'}）`,
-        `相识状态：${ctx.acquainted ? '旧识' : '素昧平生'}（请据此选择称呼与语气）`
-      ].join('\n')
-      const out = await gw.complete(prompt, {
-        maxTokens: 700,
-        temperature: resolveAgentTemperature(
-          [ctx.a.agent?.temperature, ctx.b.agent?.temperature],
-          gw.defaultTemperature
-        ),
-        timeoutMs: 45_000
-      })
-      if (!out) return null
-      rt.dialogueTokens += out.tokens ?? 0
-      rt.dialogueCalls += 1
-      try {
-        const match = /\[[\s\S]*\]/.exec(out.text)
-        if (!match) return null
-        const arr: unknown = JSON.parse(match[0])
-        if (!Array.isArray(arr)) return null
-        const lines = arr.filter((x): x is string => typeof x === 'string' && !!x.trim()).slice(0, 4)
-        return lines.length ? lines : null
-      } catch {
-        return null
-      }
-    }
-  }
-
   /** 开启/继续上帝视角实时模拟；区域坐标与角色位置会持久化，回退时随快照恢复。 */
   async startLive(worldId: string, speed?: number): Promise<LiveView> {
     const existing = this.lives.get(worldId)
@@ -401,7 +398,7 @@ export class SimulationOrchestrator {
       worldId, live, state, events: [], history: firstEvents, commands: [],
       project: checkpoint,
       rng, timer: null, lastTickMs: Date.now(), lastFlushMs: Date.now(), lastFrameMs: 0,
-      dirty: false, dialogueTokens: 0, dialogueCalls: 0, dialogueCallsThisTick: 0, busy: false
+      dirty: false, dialogueTokens: 0, dialogueCalls: 0, busy: false
     }
     this.lives.set(worldId, runtime)
     runtime.timer = setInterval(() => { void this.tickLive(runtime) }, 100)
@@ -485,7 +482,7 @@ export class SimulationOrchestrator {
     rt.lastTickMs = now
     if (deltaMs <= 0) return
     rt.busy = true
-    rt.dialogueCallsThisTick = 0
+    const strict = this.requireAgents
     try {
       const result = await advanceLive({
         live: rt.live,
@@ -493,8 +490,13 @@ export class SimulationOrchestrator {
         worldId: rt.worldId,
         deltaMinutes: (deltaMs / 1000) * rt.live.speed,
         rng: rt.rng,
-        dialogue: this.dialogueProvider(rt)
+        characterAgent: strict ? createCharacterAgentPort(this.characterAgents) : undefined,
+        requireAgents: strict,
+        history: rt.history,
+        narrativeStyle: rt.project.config.narrativeStyle
       })
+      rt.dialogueTokens += result.tokensUsed
+      rt.dialogueCalls += result.calls
       rt.state = result.state
       rt.events.push(...result.events)
       rt.history.push(...result.events)
@@ -725,7 +727,8 @@ export class SimulationOrchestrator {
     run.targetYear = targetYear
     run.lastMessage = undefined
     const gw = getGateway()
-    const port = gw ? createModelPort(gw) : undefined
+    const port = gw ? this.agentModelPort(gw) : undefined
+    const strict = this.requireAgents
     let current = bundle
     let completed = current.project.frontier
 
@@ -751,8 +754,17 @@ export class SimulationOrchestrator {
           config: current.project.config,
           rng,
           divine,
-          model: port
+          model: port,
+          requireCharacterAgents: strict,
+          buildCharacterContexts: strict ? this.characterContextBuilder(current.project.config.narrativeStyle) : undefined
         })
+
+        if (strict && result.modelFailures > 0) {
+          this.emit({
+            type: 'sim:error', worldId,
+            message: `第 ${year} 年有 ${result.modelFailures} 个角色 Agent 未能输出合法行为，角色行为未降级为规则。`
+          })
+        }
 
         const pending = divine[0]
         const applied = pending ? result.appliedCommandIds.includes(pending.commandId) : false
@@ -978,7 +990,7 @@ export class SimulationOrchestrator {
     if (!gw) return { text: summary, usedModel: false }
     const out = await gw.complete(
       `根据以下已发生事件，改写成一段连贯的中文小说章节初稿，不改变任何事实与因果，文风：${opts.style ?? bundle.project.config.narrativeStyle}。\n\n${summary}`,
-      { maxTokens: 2400, temperature: gw.defaultTemperature, timeoutMs: 120_000, retryOnTimeout: true }
+      { maxTokens: 5000, temperature: gw.defaultTemperature, timeoutMs: 180_000, retryOnTimeout: true }
     )
     if (!out) return { text: summary, usedModel: false }
     return { text: out.text, usedModel: true }

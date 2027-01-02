@@ -6,10 +6,14 @@ import { readJsonFile, writeJsonAtomic } from '../storage/atomic'
 import { encryptSecret, decryptSecret, isEncryptionAvailable } from './safe-storage'
 import {
   PROVIDER_CATALOG, PROVIDER_APIS, findCatalogProvider, modelRef, parseModelRef,
-  modelListEndpointPlan, parseDiscoveredModels, stripTrailingSlashes,
+  modelListEndpointPlan, stripTrailingSlashes,
   type ProviderApi, type ProviderModel, type ProviderConfig, type PublicProviderConfig,
-  type CatalogProvider, type ProviderInput, ProviderInputSchema
+  type CatalogProvider, type CatalogProviderOption, type ModelBindingsState,
+  type ModelBindingsPatch, type ProviderInput, ProviderInputSchema
 } from '../../shared/provider'
+import { modelListEndpointPlanV2 } from '../../shared/model-endpoint'
+import { parseDiscoveredModels } from '../../shared/model-discovery'
+import { listCatalogProviders, getCatalogProvider, toCatalogOptions } from './provider-catalog'
 import { z } from 'zod'
 
 export const DEFAULTS = {
@@ -45,7 +49,14 @@ export interface StoredProvider {
   enabled: boolean
   models: ProviderModel[]
   headers?: Record<string, string>
+  modelOverrides?: Record<string, { contextWindow?: number; maxTokens?: number }>
+  compat?: Record<string, unknown>
+  env?: Record<string, string>
   catalog?: boolean
+  keyOptional?: boolean
+  keySupported?: boolean
+  oauthSupported?: boolean
+  requiresBaseUrl?: boolean
 }
 
 export interface StoredSettings {
@@ -59,6 +70,8 @@ export interface PublicProviderState {
   providers: PublicProviderConfig[]
   defaultModelId: string | null
   catalog: readonly CatalogProvider[]
+  catalogOptions: readonly CatalogProviderOption[]
+  bindings: ModelBindingsState
   temperature: number
   maxTokens: number
   keyStorageAvailable: boolean
@@ -75,9 +88,18 @@ export interface ProviderTestResult {
   models: string[]
 }
 
+const ReasoningEffortsStoredSchema = z.record(
+  z.string(),
+  z.union([z.string().trim().min(1), z.null()])
+)
+
 const ProviderModelSchema = z.object({
   id: z.string().min(1),
   name: z.string().min(1).optional(),
+  label: z.string().min(1).optional(),
+  api: z.enum(PROVIDER_APIS as unknown as readonly [ProviderApi, ...ProviderApi[]]).optional(),
+  reasoningEfforts: ReasoningEffortsStoredSchema.optional(),
+  compat: z.record(z.string(), z.unknown()).optional(),
   contextWindow: z.number().int().positive().optional(),
   maxTokens: z.number().int().positive().optional()
 })
@@ -91,7 +113,17 @@ const StoredProviderSchema = z.object({
   enabled: z.boolean(),
   models: z.array(ProviderModelSchema),
   headers: z.record(z.string(), z.string()).optional(),
-  catalog: z.boolean().optional()
+  modelOverrides: z.record(z.string(), z.object({
+    contextWindow: z.number().int().positive().optional(),
+    maxTokens: z.number().int().positive().optional()
+  })).optional(),
+  compat: z.record(z.string(), z.unknown()).optional(),
+  env: z.record(z.string(), z.string()).optional(),
+  catalog: z.boolean().optional(),
+  keyOptional: z.boolean().optional(),
+  keySupported: z.boolean().optional(),
+  oauthSupported: z.boolean().optional(),
+  requiresBaseUrl: z.boolean().optional()
 })
 
 const StoredSettingsSchema = z.object({
@@ -101,8 +133,124 @@ const StoredSettingsSchema = z.object({
   defaultModelId: z.string().min(1).nullable()
 }).strict()
 
+const ModelBindingStoredSchema = z.object({
+  agentId: z.string().min(1),
+  modelId: z.string().nullable(),
+  thinkingLevel: z.string().optional(),
+  temperature: z.number().min(0).max(2).optional()
+})
+
+const ModelBindingsStoredSchema = z.object({
+  defaultModelId: z.string().nullable().optional(),
+  defaultThinkingLevel: z.string().optional(),
+  bindings: z.array(ModelBindingStoredSchema).default([])
+}).strict()
+
 export function settingsFile(): string {
   return join(app.getPath('userData'), 'model-settings.json')
+}
+
+/** 按代理模型绑定文件（对齐 ink-mind model-bindings.json，独立于供应商凭据存储） */
+export function bindingsFile(): string {
+  return join(app.getPath('userData'), 'model-bindings.json')
+}
+
+const EMPTY_BINDINGS: ModelBindingsState = { defaultModelId: null, bindings: [] }
+
+/** 严格读取按代理模型绑定；损坏/旧格式拒绝迁移，原子重建为空绑定 */
+export async function readBindings(): Promise<ModelBindingsState> {
+  const raw = await readJsonFile<unknown>(bindingsFile())
+  const parsed = ModelBindingsStoredSchema.safeParse(raw ?? {})
+  if (!parsed.success) {
+    await writeJsonAtomic(bindingsFile(), EMPTY_BINDINGS)
+    return EMPTY_BINDINGS
+  }
+  const ids = new Set(parsed.data.bindings.map(b => b.agentId))
+  if (ids.size !== parsed.data.bindings.length) {
+    await writeJsonAtomic(bindingsFile(), EMPTY_BINDINGS)
+    return EMPTY_BINDINGS
+  }
+  return {
+    defaultModelId: parsed.data.defaultModelId ?? null,
+    ...(parsed.data.defaultThinkingLevel ? { defaultThinkingLevel: parsed.data.defaultThinkingLevel } : {}),
+    bindings: parsed.data.bindings
+  }
+}
+
+/** 按代理模型绑定读-改-写串行队列 */
+let bindingsWriteQueue: Promise<unknown> = Promise.resolve()
+
+export function writeBindings(bindings: ModelBindingsState): Promise<ModelBindingsState> {
+  const next = bindingsWriteQueue.then(async () => {
+    const parsed = ModelBindingsStoredSchema.parse(bindings)
+    await writeJsonAtomic(bindingsFile(), parsed)
+    return parsed as ModelBindingsState
+  })
+  bindingsWriteQueue = next.catch(() => undefined)
+  return next
+}
+
+/** 校验并应用按代理模型绑定补丁；悬空模型引用与重复 agentId 整笔拒绝 */
+export function applyBindingsPatch(current: ModelBindingsState, patch: ModelBindingsPatch, stored: StoredSettings): ModelBindingsState {
+  const validRefs = new Set(stored.providers.flatMap(p => p.models.map(m => modelRef(p.id, m.id))))
+  const nextDefault = patch.defaultModelId === undefined ? current.defaultModelId : patch.defaultModelId
+  if (nextDefault !== null && !validRefs.has(nextDefault)) throw new Error('默认模型引用无效，请先在供应商中选择模型')
+  const bindings = [...current.bindings]
+  for (const item of patch.bindings ?? []) {
+    if (item.modelId !== null && !validRefs.has(item.modelId)) {
+      throw new Error(`模型 ${item.modelId} 不存在，绑定已拒绝（整笔未生效）`)
+    }
+    const cleaned = {
+      agentId: item.agentId,
+      modelId: item.modelId,
+      ...(item.thinkingLevel ? { thinkingLevel: item.thinkingLevel } : {}),
+      ...(typeof item.temperature === 'number' ? { temperature: item.temperature } : {})
+    }
+    const idx = bindings.findIndex(b => b.agentId === item.agentId)
+    // temperature=null 显式清除绑定温度
+    if (item.temperature === null && idx >= 0) {
+      delete cleaned.temperature
+    }
+    if (idx >= 0) bindings[idx] = cleaned
+    else bindings.push(cleaned)
+  }
+  const ids = new Set(bindings.map(b => b.agentId))
+  if (ids.size !== bindings.length) throw new Error('同一代理存在重复绑定')
+  return {
+    defaultModelId: nextDefault,
+    ...(patch.defaultThinkingLevel ? { defaultThinkingLevel: patch.defaultThinkingLevel } : current.defaultThinkingLevel
+      ? { defaultThinkingLevel: current.defaultThinkingLevel } : {}),
+    bindings
+  }
+}
+
+/** 解析指定代理（助手/角色）的生效模型与偏好（绑定 > 默认模型 > 首个启用模型） */
+export function resolveAgentBinding(stored: StoredSettings, bindings: ModelBindingsState, agentId: string): {
+  provider: StoredProvider
+  model: ProviderModel
+  modelId: string
+  thinkingLevel?: string
+  temperature?: number
+} | null {
+  const binding = bindings.bindings.find(b => b.agentId === agentId)
+  const ref = binding?.modelId ?? bindings.defaultModelId ?? stored.defaultModelId
+  let eff = ref ? (() => {
+    const parsed = parseModelRef(ref)
+    if (!parsed) return null
+    const provider = stored.providers.find(p => p.id === parsed.providerId && p.enabled)
+    const model = provider?.models.find(m => m.id === parsed.modelId)
+    return provider && model ? { provider, model } : null
+  })() : null
+  eff ??= resolveEffectiveProvider(stored)
+  if (!eff) return null
+  return {
+    provider: eff.provider,
+    model: eff.model!,
+    modelId: modelRef(eff.provider.id, eff.model!.id),
+    ...(binding?.thinkingLevel ? { thinkingLevel: binding.thinkingLevel } : bindings.defaultThinkingLevel
+      ? { thinkingLevel: bindings.defaultThinkingLevel } : {}),
+    ...(binding?.temperature !== undefined ? { temperature: binding.temperature } : {})
+  }
 }
 
 /** 内存中的待加密明文标记；读取-修改-写入事务内有效，绝不落盘。 */
@@ -140,7 +288,7 @@ function resolveFirstModel(providers: readonly StoredProvider[]): string | null 
 }
 
 /** 解析当前生效的供应商与模型（默认模型优先，否则首个启用模型）。 */
-export function resolveEffectiveProvider(stored: StoredSettings): { provider: StoredProvider; model: ProviderModel | null } | null {
+export function resolveEffectiveProvider(stored: StoredSettings): { provider: StoredProvider; model: ProviderModel } | null {
   const ref = parseModelRef(stored.defaultModelId)
   if (ref) {
     const provider = stored.providers.find(p => p.id === ref.providerId && p.enabled)
@@ -195,6 +343,39 @@ export function toPublicSettings(s: ModelSettings): PublicModelSettings {
   return { ...rest, hasApiKey: !!s.apiKey }
 }
 
+function enrichModels(stored: StoredProvider): ProviderModel[] {
+  if (!stored.catalog) return stored.models
+  const cat = getCatalogProvider(stored.id)
+  if (!cat?.modelInfos?.length) return stored.models
+  const byId = new Map(cat.modelInfos.map(m => [m.id, m]))
+  return stored.models.map(m => {
+    const info = byId.get(m.id)
+    if (!info) return m
+    return {
+      ...m,
+      ...(info.name && !m.name ? { name: info.name } : {}),
+      api: m.api ?? info.api,
+      ...(info.reasoningEfforts ? { reasoningEfforts: m.reasoningEfforts ?? info.reasoningEfforts } : {}),
+      ...(info.contextWindow ? { contextWindow: m.contextWindow ?? info.contextWindow } : {}),
+      ...(info.maxTokens ? { maxTokens: m.maxTokens ?? info.maxTokens } : {})
+    }
+  })
+}
+
+function advancedFields(stored: StoredProvider) {
+  return {
+    ...(stored.headers ? { headers: stored.headers } : {}),
+    ...(stored.modelOverrides ? { modelOverrides: stored.modelOverrides } : {}),
+    ...(stored.compat ? { compat: stored.compat } : {}),
+    ...(stored.env ? { env: stored.env } : {}),
+    ...(stored.catalog ? { catalog: true } : {}),
+    ...(stored.keyOptional !== undefined ? { keyOptional: stored.keyOptional } : {}),
+    ...(stored.keySupported !== undefined ? { keySupported: stored.keySupported } : {}),
+    ...(stored.oauthSupported !== undefined ? { oauthSupported: stored.oauthSupported } : {}),
+    ...(stored.requiresBaseUrl !== undefined ? { requiresBaseUrl: stored.requiresBaseUrl } : {})
+  }
+}
+
 export function toProvider(stored: StoredProvider): ProviderConfig {
   return {
     id: stored.id,
@@ -203,9 +384,8 @@ export function toProvider(stored: StoredProvider): ProviderConfig {
     baseURL: stored.baseURL,
     apiKey: safeDecrypt(stored.apiKeyCipher),
     enabled: stored.enabled,
-    models: stored.models,
-    ...(stored.headers ? { headers: stored.headers } : {}),
-    ...(stored.catalog ? { catalog: true } : {})
+    models: enrichModels(stored),
+    ...advancedFields(stored)
   }
 }
 
@@ -216,9 +396,8 @@ export function toPublicProvider(stored: StoredProvider): PublicProviderConfig {
     api: stored.api,
     baseURL: stored.baseURL,
     enabled: stored.enabled,
-    models: stored.models,
-    ...(stored.headers ? { headers: stored.headers } : {}),
-    ...(stored.catalog ? { catalog: true } : {}),
+    models: enrichModels(stored),
+    ...advancedFields(stored),
     hasApiKey: !!safeDecrypt(stored.apiKeyCipher)
   }
 }
@@ -227,12 +406,19 @@ let lastRebuildNotice: string | undefined
 
 export const REBUILD_NOTICE = '检测到不受支持的旧版模型配置，已按当前格式重建，请重新配置供应商与密钥。'
 
-export function toProviderState(stored: StoredSettings, runtime?: PublicModelSettings): PublicProviderState {
+export function toProviderState(
+  stored: StoredSettings,
+  runtime?: PublicModelSettings,
+  bindings: ModelBindingsState = EMPTY_BINDINGS
+): PublicProviderState {
   const eff = resolveEffectiveProvider(stored)
+  const providers = stored.providers.map(toPublicProvider)
   return {
-    providers: stored.providers.map(toPublicProvider),
+    providers,
     defaultModelId: eff ? modelRef(eff.provider.id, eff.model!.id) : null,
-    catalog: PROVIDER_CATALOG,
+    catalog: [...PROVIDER_CATALOG, ...listCatalogProviders().filter(p => !findCatalogProvider(p.id))],
+    catalogOptions: toCatalogOptions(new Set(stored.providers.map(p => p.id))),
+    bindings,
     temperature: stored.temperature,
     maxTokens: stored.maxTokens,
     keyStorageAvailable: isEncryptionAvailable(),
@@ -293,17 +479,27 @@ export function applyProviderUpsert(stored: StoredSettings, input: ProviderInput
   const parsed = ProviderInputSchema.parse(input)
   const idx = stored.providers.findIndex(p => p.id === parsed.id)
   const existing = idx >= 0 ? stored.providers[idx] : undefined
-  const catalog = findCatalogProvider(parsed.id)
+  const catalog = getCatalogProvider(parsed.id) ?? findCatalogProvider(parsed.id)
+  const isCatalog = parsed.catalog === true || (!existing && !!catalog)
+  // 目录条目：端点/线协议/模型清单以目录为单一真源（除非显式要求自定义端点）
+  const catEntry = isCatalog && catalog ? catalog : undefined
   const cipher = pendingKey(parsed.apiKey, existing)
   const record: StoredProvider = {
     id: parsed.id,
-    name: parsed.name,
-    api: parsed.api,
-    baseURL: parsed.baseURL,
+    name: parsed.name || catEntry?.name || parsed.id,
+    api: catEntry?.api ?? parsed.api,
+    baseURL: catEntry && !parsed.requiresBaseUrl ? catEntry.baseURL : parsed.baseURL,
     enabled: parsed.enabled,
-    models: parsed.models,
+    models: catEntry && !parsed.baseURL ? catEntry.models.map(id => ({ id })) : parsed.models,
     ...(parsed.headers ? { headers: parsed.headers } : {}),
-    ...(parsed.catalog === true || (!existing && catalog) ? { catalog: true } : {}),
+    ...(parsed.modelOverrides ? { modelOverrides: parsed.modelOverrides } : {}),
+    ...(parsed.compat ? { compat: parsed.compat } : {}),
+    ...(parsed.env ? { env: parsed.env } : {}),
+    ...(isCatalog ? { catalog: true } : {}),
+    ...(parsed.keyOptional !== undefined ? { keyOptional: parsed.keyOptional } : catEntry?.keyOptional !== undefined ? { keyOptional: catEntry.keyOptional } : {}),
+    ...(parsed.keySupported !== undefined ? { keySupported: parsed.keySupported } : catEntry?.keySupported !== undefined ? { keySupported: catEntry.keySupported } : {}),
+    ...(parsed.oauthSupported !== undefined ? { oauthSupported: parsed.oauthSupported } : catEntry?.oauthSupported !== undefined ? { oauthSupported: catEntry.oauthSupported } : {}),
+    ...(parsed.requiresBaseUrl !== undefined ? { requiresBaseUrl: parsed.requiresBaseUrl } : catEntry?.requiresBaseUrl !== undefined ? { requiresBaseUrl: catEntry.requiresBaseUrl } : {}),
     ...(cipher ? { apiKeyCipher: cipher } : {})
   }
   const providers = [...stored.providers]
@@ -358,7 +554,7 @@ export function applyGenerationDefaults(stored: StoredSettings, patch: { tempera
 
 /** 从远端 /models 发现模型清单（自动按线协议选择端点与鉴权头）。 */
 export async function discoverModelsForProvider(provider: ProviderConfig, timeoutMs = 12_000): Promise<ProviderModel[]> {
-  const plan = modelListEndpointPlan(provider.baseURL, provider.api)
+  const plan = modelListEndpointPlanV2(provider.baseURL, provider.api)
   let lastError: unknown = null
   for (const url of plan.urls) {
     const headers: Record<string, string> = { accept: 'application/json', ...(provider.headers ?? {}) }
@@ -377,7 +573,10 @@ export async function discoverModelsForProvider(provider: ProviderConfig, timeou
         continue
       }
       const body = await res.json() as unknown
-      const models = parseDiscoveredModels(body, plan.listKey)
+      const root = body && typeof body === 'object' && !Array.isArray(body) ? body as Record<string, unknown> : null
+      const rawKey = root && !Array.isArray(root[plan.listKey]) && Array.isArray(root.models) ? 'models' : plan.listKey
+      // 上下文/输出上限与思考档位只认上游明确给出的数值/枚举，不发明默认值
+      const models: ProviderModel[] = parseDiscoveredModels(body, rawKey)
       if (models.length) return models
       lastError = new Error('模型清单为空或格式无法识别')
     } catch (err) {

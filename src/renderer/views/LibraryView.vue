@@ -79,7 +79,12 @@
     <n-button v-if="!assistantOpen" class="ga-toggle" type="primary" size="small" data-testid="global-assistant-fab" @click="assistantOpen = true">
       全局助手 · 对话创建世界
     </n-button>
-    <div v-if="assistantOpen" class="ga-drawer" data-testid="global-assistant-drawer">
+    <div v-if="assistantOpen" class="ga-drawer" data-testid="global-assistant-drawer" :style="{ width: `${drawerWidth}px` }">
+      <PanelResizeHandle
+        :width="drawerWidth" :min-width="320" :max-width="Math.max(320, windowWidth - 240)"
+        :dragging="resizing" label="全局助手" testid="global-assistant-resize"
+        @drag="startResize" @key="handleResizeKey"
+      />
       <ChatPanel
         scope="global"
         title="全局助手"
@@ -89,9 +94,11 @@
         empty-hint="描述世界观、势力与角色，AI 会解析成结构化设定；也可开启联网搜索查资料。"
         :suggestions="suggestions"
         draft-key="global-assistant"
+        allow-agent-switch
         closable
         @close="assistantOpen = false"
         @world-created="onWorldCreated"
+        @switch-agent="onSwitchAgent"
       />
     </div>
   </div>
@@ -104,6 +111,7 @@ import { useMessage } from 'naive-ui'
 import { api } from '../api'
 import { useWorldStore } from '../stores/world'
 import ChatPanel from '../components/chat/ChatPanel.vue'
+import PanelResizeHandle from '../components/chat/PanelResizeHandle.vue'
 import type { WorldSummary } from '../../preload/api'
 
 const router = useRouter()
@@ -118,6 +126,39 @@ const suggestions = [
 const showRename = ref(false)
 const renameValue = ref('')
 const renamingId = ref('')
+const drawerWidth = ref(430)
+const resizing = ref(false)
+const windowWidth = ref(typeof window === 'undefined' ? 1280 : window.innerWidth)
+const DEFAULT_DRAWER_WIDTH = 430
+
+function startResize(event: MouseEvent) {
+  resizing.value = true
+  const startX = event.clientX
+  const startWidth = drawerWidth.value
+  const onMove = (ev: MouseEvent) => {
+    drawerWidth.value = Math.min(Math.max(320, window.innerWidth - 240), Math.max(320, startWidth + startX - ev.clientX))
+  }
+  const onUp = () => {
+    resizing.value = false
+    window.removeEventListener('mousemove', onMove)
+    window.removeEventListener('mouseup', onUp)
+  }
+  window.addEventListener('mousemove', onMove)
+  window.addEventListener('mouseup', onUp)
+}
+function handleResizeKey(event: KeyboardEvent) {
+  const step = event.shiftKey ? 48 : 16
+  const max = Math.max(320, window.innerWidth - 240)
+  if (event.key === 'ArrowLeft') { drawerWidth.value = Math.min(max, drawerWidth.value + step); event.preventDefault() }
+  else if (event.key === 'ArrowRight') { drawerWidth.value = Math.max(320, drawerWidth.value - step); event.preventDefault() }
+  else if (event.key === 'Home') { drawerWidth.value = DEFAULT_DRAWER_WIDTH; event.preventDefault() }
+}
+function onSwitchAgent(scope: 'global' | 'project') {
+  if (scope === 'project' && store.currentWorldId) {
+    assistantOpen.value = false
+    void router.push(`/world/${store.currentWorldId}`)
+  }
+}
 
 /** 返回世界库时刷新列表，保证外部 MCP / 其他窗口创建的世界立即可见。 */
 onMounted(() => { void store.loadWorlds() })

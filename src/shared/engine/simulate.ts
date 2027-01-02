@@ -1,7 +1,9 @@
 // 年度模拟纯核心（FR-4 / 10.1）：感知 -> 行动意图 -> 碰撞裁定 -> 状态变更 -> 事件 -> 记忆 -> 演化 -> 提交。
 // 所有随机性来自注入的 Rng，所有 id 来自注入/确定性 idGen；不访问 fs/网络/时钟。
-// 模型（ModelPort）只能提供意图与叙事润色；状态变更一律由本引擎校验并结算（模型只提案，引擎定状态）。
+// AI-only 模式（requireCharacterAgents）下每个在世角色的行为都由其独立 Agent 产生；
+// 引擎只做合法性校验与状态结算，绝不用规则/随机替角色发明行动或对白。
 import type { Rng } from '../rng'
+import type { CharacterAgentContext } from './character-agent'
 import { hashState } from '../hash'
 import { computeIdWatermark, createIdGenerator, type IdGenerator } from '../ids'
 import type {
@@ -60,6 +62,8 @@ export interface ActionContext {
     /** 角色 Agent 的独立温度；未配置则继承全局模型温度。 */
     temperature?: number
   }>
+  /** 每个在世角色独立 Agent 的专属上下文（AI-only 模式必填）。 */
+  characterContexts?: CharacterAgentContext[]
 }
 
 export interface DivineContext {
@@ -98,6 +102,10 @@ export interface SimYearInput {
   idGen?: IdGenerator
   divine?: PendingDivine[]
   model?: ModelPort
+  /** AI-only 模式：角色行动与相遇必须来自其独立 Agent，失败时显式记录而不降级为规则行为。 */
+  requireCharacterAgents?: boolean
+  /** 为指定在世角色构造独立 Agent 上下文（仅 AI-only 模式使用）。 */
+  buildCharacterContexts?: (state: WorldState, history: WorldEvent[], characterIds: string[], year: number) => CharacterAgentContext[]
   /** 实时模式跨年结算：跳过年度移动与碰撞（已由实时层在年内完成），仅结算年龄/突破/演化/神谕等。 */
   skipActionAndCollision?: boolean
 }
@@ -121,6 +129,13 @@ export interface SimYearResult {
 }
 
 const clampAffinity = (n: number) => Math.max(-100, Math.min(100, n))
+
+/** 演化强度对社交涌现的调节；balanced 保持 1（与既有确定性基线完全一致）。 */
+function socialIntensity(intensity: SimulationConfig['evolutionIntensity']): number {
+  if (intensity === 'conservative') return 0.7
+  if (intensity === 'radical') return 1.45
+  return 1
+}
 
 function uniq<T>(arr: T[]): T[] {
   return Array.from(new Set(arr))
@@ -333,16 +348,86 @@ export async function simulateYear(input: SimYearInput): Promise<SimYearResult> 
     }
   }
 
-  // ---- 3. 角色自主行动：模型仅提交意图，引擎校验合法性与裁定结果 ----
+  // ---- 3. 角色自主行动：AI-only 模式下每个角色由其独立 Agent 决定；引擎只校验并结算 ----
+  const strict = input.requireCharacterAgents === true
   const aliveChars = input.skipActionAndCollision
     ? []
     : draft.characters.filter((c) => c.state.alive && c.agent.enabled)
   const proposalByChar = new Map<string, ActorProposal>()
   const encounterBias = new Map<string, { targetId: string; hostile: boolean }>()
   let boostForge = false
+  let forgeCharacterId: string | undefined
+
+  const applyProposal = (ch: Character, proposal: ActorProposal) => {
+    if (proposal.action === 'move' && proposal.targetRegionId) {
+      mut(setChange(`characters.${ch.id}.locationRegionId`, proposal.targetRegionId, '自主择路'))
+      return
+    }
+    if (proposal.action === 'social' || proposal.action === 'attack') {
+      if (proposal.targetCharacterId && getCharacter(draft, proposal.targetCharacterId)?.state.alive) {
+        encounterBias.set(ch.id, { targetId: proposal.targetCharacterId, hostile: proposal.action === 'attack' })
+      }
+      if (proposal.text) {
+        commit({
+          type: 'action',
+          importance: 2,
+          title: `${ch.name}有意${proposal.text}`,
+          summary: proposal.text,
+          narrative: `${ch.name}打定主意：${proposal.text}`,
+          participantIds: [ch.id],
+          regionId: ch.locationRegionId,
+          causeEventIds: findCause([ch.id]),
+          visibility: 'private'
+        })
+      }
+      return
+    }
+    if (proposal.action === 'forge') {
+      boostForge = true
+      forgeCharacterId = ch.id
+    }
+    // 修炼 / 突破：由角色 Agent 主动选择 cultivate 才尝试突破，结果仍由引擎裁定
+    if (proposal.action === 'cultivate') {
+      const ps = getPowerSystem(draft, ch.abilities.powerSystemId)
+      const maxRank = ps && ps.realms.length > 0 ? ps.realms.length - 1 : 99
+      const cur = realmRank(ch, draft)
+      const chance = (ch.agent.importance === 'minor' ? 0.12 : 0.22) * (ch.state.injury ? 0.5 : 1) * 1.6
+      if (cur < maxRank && rng.chance(chance)) {
+        const newRank = cur + 1
+        const realmLabel = ps?.realms[newRank]?.name ?? `第${newRank + 1}重`
+        commit({
+          type: 'breakthrough',
+          importance: ch.agent.importance === 'major' ? 4 : 3,
+          title: `${ch.name}突破至${realmLabel}`,
+          summary: `${ch.name}闭关修炼，境界提升至${realmLabel}。`,
+          narrative: `灵气运转，${ch.name}周身气息暴涨，终于冲破关隘，成就${realmLabel}之境。`,
+          participantIds: [ch.id],
+          regionId: ch.locationRegionId,
+          causeEventIds: findCause([ch.id]),
+          effects: [incChange(`characters.${ch.id}.abilities.realmIndex`, 1, '突破境界')],
+          visibility: 'public'
+        })
+      }
+    }
+    if (proposal.text && proposal.action !== 'cultivate') {
+      commit({
+        type: 'action',
+        importance: 2,
+        title: `${ch.name}${proposal.text}`,
+        summary: proposal.text,
+        narrative: `${ch.name}决意：${proposal.text}`,
+        participantIds: [ch.id],
+        regionId: ch.locationRegionId,
+        causeEventIds: findCause([ch.id]),
+        visibility: 'private'
+      })
+    }
+  }
 
   if (aliveChars.length && model?.decideActions) {
-    const focus = aliveChars.filter((c) => c.agent.importance !== 'minor').slice(0, 5)
+    const focus = strict
+      ? aliveChars
+      : aliveChars.filter((c) => c.agent.importance !== 'minor').slice(0, 5)
     if (focus.length) {
       const publicEvents = new Map(
         input.events
@@ -379,7 +464,10 @@ export async function simulateYear(input: SimYearInput): Promise<SimYearResult> 
             .map((eid) => publicEvents.get(eid)?.title)
             .filter((t): t is string => !!t),
           temperature: ch.agent.temperature
-        }))
+        })),
+        ...(strict && input.buildCharacterContexts
+          ? { characterContexts: input.buildCharacterContexts(draft, [...input.events, ...newEvents], focus.map((c) => c.id), year) }
+          : {})
       }
       try {
         const out = await model.decideActions(actionCtx)
@@ -402,92 +490,81 @@ export async function simulateYear(input: SimYearInput): Promise<SimYearResult> 
             if (p.action === 'forge') boostForge = true
           }
         } else {
-          modelFailures += 1
+          modelFailures += strict ? focus.length : 1
         }
       } catch {
-        // 模型不可用：保留规则策略并计入连续失败信号，不中断年度事务
-        modelFailures += 1
+        // AI-only 模式下显式记录每个角色 Agent 失败，绝不以规则策略冒充角色行为
+        modelFailures += strict ? focus.length : 1
       }
     }
+  } else if (strict && aliveChars.length) {
+    modelFailures += aliveChars.length
   }
 
-  for (const ch of aliveChars) {
-    const roll = rng.next()
-    const region = getRegion(draft, ch.locationRegionId)
-    const proposal = proposalByChar.get(ch.id)
+  if (strict) {
+    // 角色行为完全来自各自 Agent；缺失提案的年份该角色静默，不产生随机移动/修炼/事件
+    for (const ch of aliveChars) {
+      const proposal = proposalByChar.get(ch.id)
+      if (!proposal) { modelFailures += 1; continue }
+      applyProposal(ch, proposal)
+    }
+  } else {
+    for (const ch of aliveChars) {
+      const roll = rng.next()
+      const region = getRegion(draft, ch.locationRegionId)
+      const proposal = proposalByChar.get(ch.id)
 
-    // 受伤：优先休养
-    if (ch.state.injury && roll < 0.5) {
-      if (rng.chance(0.4)) {
-        mut(removeChange(`characters.${ch.id}.state.injury`, undefined, '休养好转'))
+      // 受伤：优先休养
+      if (ch.state.injury && roll < 0.5) {
+        if (rng.chance(0.4)) {
+          mut(removeChange(`characters.${ch.id}.state.injury`, undefined, '休养好转'))
+        }
+        continue
       }
-      continue
-    }
 
-    // 模型意图：移动须经邻接校验；社交/冲突写入本年碰撞偏好并留下私有意图记录
-    if (proposal?.action === 'move' && proposal.targetRegionId) {
-      mut(setChange(`characters.${ch.id}.locationRegionId`, proposal.targetRegionId, '自主择路'))
-      continue
-    }
-    if (proposal?.action === 'social' || proposal?.action === 'attack') {
-      if (proposal.targetCharacterId && getCharacter(draft, proposal.targetCharacterId)?.state.alive) {
-        encounterBias.set(ch.id, { targetId: proposal.targetCharacterId, hostile: proposal.action === 'attack' })
+      if (proposal) {
+        applyProposal(ch, proposal)
+        continue
       }
-      if (proposal.text) {
-        commit({
-          type: 'action',
-          importance: 2,
-          title: `${ch.name}有意${proposal.text}`,
-          summary: proposal.text,
-          narrative: `${ch.name}打定主意：${proposal.text}`,
-          participantIds: [ch.id],
-          regionId: ch.locationRegionId,
-          causeEventIds: findCause([ch.id]),
-          visibility: 'private'
-        })
-      }
-      continue
-    }
 
-    // 移动：沿相邻关系，一年最多一跳，不能瞬移
-    if (region && region.adjacency.length > 0 && roll < 0.32) {
-      const targetId = rng.pick(region.adjacency)
-      const target = getRegion(draft, targetId)
-      const canEnter =
-        !!target && (target.status !== 'ruined' || rng.chance(0.3))
-      if (canEnter) {
-        mut(setChange(`characters.${ch.id}.locationRegionId`, targetId, '移动'))
+      // 离线规则基线（仅未要求 AI-only 的纯逻辑测试车道）：沿相邻关系移动，一年最多一跳
+      if (region && region.adjacency.length > 0 && roll < 0.32) {
+        const targetId = rng.pick(region.adjacency)
+        const target = getRegion(draft, targetId)
+        const canEnter =
+          !!target && (target.status !== 'ruined' || rng.chance(0.3))
+        if (canEnter) {
+          mut(setChange(`characters.${ch.id}.locationRegionId`, targetId, '移动'))
+        }
+        continue
       }
-      continue
-    }
 
-    // 修炼 / 突破
-    if (roll < 0.72 || proposal?.action === 'cultivate') {
-      const ps = getPowerSystem(draft, ch.abilities.powerSystemId)
-      const maxRank = ps && ps.realms.length > 0 ? ps.realms.length - 1 : 99
-      const cur = realmRank(ch, draft)
-      const chance = (ch.agent.importance === 'minor' ? 0.12 : 0.22)
-        * (ch.state.injury ? 0.5 : 1)
-        * (proposal?.action === 'cultivate' ? 1.6 : 1)
-      if (cur < maxRank && rng.chance(chance)) {
-        const newRank = cur + 1
-        const realmLabel = ps?.realms[newRank]?.name ?? `第${newRank + 1}重`
-        commit({
-          type: 'breakthrough',
-          importance: ch.agent.importance === 'major' ? 4 : 3,
-          title: `${ch.name}突破至${realmLabel}`,
-          summary: `${ch.name}闭关修炼，境界提升至${realmLabel}。`,
-          narrative: `灵气运转，${ch.name}周身气息暴涨，终于冲破关隘，成就${realmLabel}之境。`,
-          participantIds: [ch.id],
-          regionId: ch.locationRegionId,
-          causeEventIds: findCause([ch.id]),
-          effects: [incChange(`characters.${ch.id}.abilities.realmIndex`, 1, '突破境界')],
-          visibility: 'public'
-        })
+      // 修炼 / 突破
+      if (roll < 0.72) {
+        const ps = getPowerSystem(draft, ch.abilities.powerSystemId)
+        const maxRank = ps && ps.realms.length > 0 ? ps.realms.length - 1 : 99
+        const cur = realmRank(ch, draft)
+        const chance = (ch.agent.importance === 'minor' ? 0.12 : 0.22) * (ch.state.injury ? 0.5 : 1)
+        if (cur < maxRank && rng.chance(chance)) {
+          const newRank = cur + 1
+          const realmLabel = ps?.realms[newRank]?.name ?? `第${newRank + 1}重`
+          commit({
+            type: 'breakthrough',
+            importance: ch.agent.importance === 'major' ? 4 : 3,
+            title: `${ch.name}突破至${realmLabel}`,
+            summary: `${ch.name}闭关修炼，境界提升至${realmLabel}。`,
+            narrative: `灵气运转，${ch.name}周身气息暴涨，终于冲破关隘，成就${realmLabel}之境。`,
+            participantIds: [ch.id],
+            regionId: ch.locationRegionId,
+            causeEventIds: findCause([ch.id]),
+            effects: [incChange(`characters.${ch.id}.abilities.realmIndex`, 1, '突破境界')],
+            visibility: 'public'
+          })
+        }
+        continue
       }
-      continue
+      // 其余：探索 / 闲置，不逐条产生事件（琐事聚合，控制噪声与成本）
     }
-    // 其余：探索 / 闲置，不逐条产生事件（琐事聚合，控制噪声与成本）
   }
 
   // ---- 4. 碰撞 / 相遇 / 冲突（引擎按境界、宝物、状态、关系、人数 + 随机裁定）----
@@ -512,7 +589,9 @@ export async function simulateYear(input: SimYearInput): Promise<SimYearResult> 
       }
       return null
     })()
-    if (!biasedPair && !rng.chance(0.48)) continue
+    // AI-only 模式下没有角色 Agent 提出社交/冲突意图就不发生随机相遇
+    const socialScale = socialIntensity(config.evolutionIntensity)
+    if (!biasedPair && (strict || !rng.chance(Math.min(0.85, 0.48 * socialScale)))) continue
 
     // 模型意图优先配对同区域目标；其余按「已相识/血脉/同门」加权抽样，
     // 陌生人仍有机会擦肩而过甚至终生不相识，不会因同处一地必然结交。
@@ -530,8 +609,10 @@ export async function simulateYear(input: SimYearInput): Promise<SimYearResult> 
         for (let j = i + 1; j < group.length; j++) {
           const x = group[i]
           const y = group[j]
+          // 神谕明示「保持路人」的双方在自然相遇中几乎不会碰面
+          if (x.relations?.[y.id]?.label === '路人' || y.relations?.[x.id]?.label === '路人') continue
           pairs.push({ a: x, b: y })
-          let weight = isAcquainted(x, y) ? 6 : 1
+          let weight = isAcquainted(x, y) ? 6 * socialScale : 1
           if (isKin(x, y)) weight += 2
           if (x.affiliationId && x.affiliationId === y.affiliationId) weight += 2
           weights.push(weight)
@@ -540,7 +621,7 @@ export async function simulateYear(input: SimYearInput): Promise<SimYearResult> 
       if (!pairs.length) continue
       const chosen = rng.weighted(pairs, weights)
       // 陌生人之间多数年份只是远远望见，有限概率才真正结识
-      if (!isAcquainted(chosen.a, chosen.b) && !rng.chance(0.5)) continue
+      if (!isAcquainted(chosen.a, chosen.b) && !rng.chance(Math.min(0.9, 0.5 * socialScale))) continue
       a = chosen.a
       b = chosen.b
     }
@@ -552,10 +633,12 @@ export async function simulateYear(input: SimYearInput): Promise<SimYearResult> 
       ? getFaction(draft, a.affiliationId)?.relations?.[b.affiliationId ?? '']
       : undefined
     const hostile = forcedHostile ?? (
-      !sameFaction &&
-      ((typeof fRel === 'number' && fRel < 0) ||
-        (typeof relAB?.affinity === 'number' && relAB.affinity < -20) ||
-        rng.chance(0.28))
+      strict ? false : (
+        !sameFaction &&
+        ((typeof fRel === 'number' && fRel < 0) ||
+          (typeof relAB?.affinity === 'number' && relAB.affinity < -20) ||
+          rng.chance(0.28))
+      )
     )
 
     const cause = findCause([a.id, b.id])
@@ -618,6 +701,13 @@ export async function simulateYear(input: SimYearInput): Promise<SimYearResult> 
       setChange(`characters.${winner.id}.relations.${loser.id}.affinity`, clampAffinity(wAff - rng.int(8, 18)), '冲突结怨'),
       setChange(`characters.${loser.id}.relations.${winner.id}.affinity`, clampAffinity(lAff - rng.int(8, 18)), '冲突结怨')
     ]
+    // 交手即相识（哪怕是仇敌），不再出现「打过一架却仍素昧平生」的矛盾
+    if (!isAcquainted(winner, loser)) {
+      effects.push(
+        setChange(`characters.${winner.id}.relations.${loser.id}.met`, true, '冲突相识'),
+        setChange(`characters.${loser.id}.relations.${winner.id}.met`, true, '冲突相识')
+      )
+    }
 
     let eventType: WorldEvent['type'] = 'conflict'
     let importance = 3
@@ -670,10 +760,14 @@ export async function simulateYear(input: SimYearInput): Promise<SimYearResult> 
   const intensity = config.evolutionIntensity
   const forgeChance = (intensity === 'conservative' ? 0.12 : intensity === 'radical' ? 0.45 : 0.28)
     * (boostForge ? 1.6 : 1)
-  if (rng.chance(forgeChance)) {
-    const candidates = draft.characters.filter(
-      (c) => c.state.alive && c.agent.importance !== 'minor' && (c.abilities.powerSystemId || c.affiliationId)
-    )
+  // AI-only 模式下只有角色 Agent 明确提出 forge 意图才可能炼出宝物
+  if (!strict || boostForge) {
+    if (strict || rng.chance(forgeChance)) {
+    const candidates = strict
+      ? draft.characters.filter((c) => c.id === forgeCharacterId && c.state.alive)
+      : draft.characters.filter(
+          (c) => c.state.alive && c.agent.importance !== 'minor' && (c.abilities.powerSystemId || c.affiliationId)
+        )
     const maker = candidates.length ? rng.pick(candidates) : undefined
     if (maker) {
       const itemId = idGen('item')
@@ -705,6 +799,7 @@ export async function simulateYear(input: SimYearInput): Promise<SimYearResult> 
         ],
         visibility: 'public'
       })
+    }
     }
   }
 
@@ -819,12 +914,12 @@ export async function simulateYear(input: SimYearInput): Promise<SimYearResult> 
 
   // ---- 9. 可选模型叙事增强：状态已由引擎裁定，模型仅润色重要事件文本；失败降级规则文案 ----
   if (model?.narrate) {
-    // 推理型真实模型单次叙事可达数十秒，每年最多润色 2 条最重要事件，兼顾文本质量与推演吞吐
-    const major = newEvents
-      .filter((e) => e.importance >= 3 && e.source !== 'divine')
-      .sort((a, b) => b.importance - a.importance)
-      .slice(0, 2)
-    for (const ev of major) {
+    // 推理型真实模型单次叙事可达数十秒，每年最多润色 2 条事件；
+    // AI-only 的平静年份可能没有 importance>=3 的大事，此时取当年最重要的事件，保证编年史始终有正文。
+    const candidates = newEvents.filter((e) => e.source !== 'divine')
+    const major = candidates.filter((e) => e.importance >= 3).sort((a, b) => b.importance - a.importance)
+    const targets = (major.length ? major : [...candidates].sort((a, b) => b.importance - a.importance || a.sequence - b.sequence)).slice(0, 2)
+    for (const ev of targets) {
       try {
         const participants = ev.participantIds
           .map((pid) => getCharacter(draft, pid))

@@ -30,7 +30,6 @@ export type DivineKind = z.infer<typeof DivineKind>
 export const DivineStatus = z.enum(['pending', 'applied', 'failed', 'reverted'])
 export const EvolutionIntensity = z.enum(['conservative', 'balanced', 'radical'])
 export const RerollBehavior = z.enum(['stay', 'rerollToFrontier'])
-export const RunState = z.enum(['idle', 'running', 'paused'])
 
 // ---------- 模拟配置 ----------
 export const AutoPauseSchema = z.object({
@@ -40,15 +39,11 @@ export const AutoPauseSchema = z.object({
   budget: z.boolean().default(true),
   modelFailure: z.boolean().default(true)
 })
-export type AutoPause = z.infer<typeof AutoPauseSchema>
-
 export const BudgetsSchema = z.object({
   perYearTokens: z.number().int().default(200_000),
   totalTokens: z.number().int().default(5_000_000),
   hardStop: z.boolean().default(true)
 })
-export type Budgets = z.infer<typeof BudgetsSchema>
-
 export const SimulationConfigSchema = z.object({
   startYear: Year.default(1),
   seed: z.string().default('worldweaver'),
@@ -92,7 +87,6 @@ export const SimulationConfigPatchSchema = z.object({
   rerollBehavior: RerollBehavior.optional(),
   liveSpeed: z.number().positive().optional()
 }).strict()
-export type SimulationConfigPatch = z.infer<typeof SimulationConfigPatchSchema>
 
 // ---------- 世界设定（宏观） ----------
 export const RegionSchema = z.object({
@@ -200,8 +194,8 @@ export const RelationValueSchema = z.object({
   affinity: z.number().default(0),
   trust: z.number().default(0),
   label: z.string().optional(),
-  /** 是否已实际相识；缺省时按旧存档中存在关系记录视为已相识。 */
-  met: z.boolean().optional()
+  /** 是否已实际相识；所有关系记录显式写入，缺省则为未相识。 */
+  met: z.boolean().default(false)
 })
 export type RelationValue = z.infer<typeof RelationValueSchema>
 export const CharacterStateSchema = z.object({
@@ -458,17 +452,12 @@ export type ActorProposal = z.infer<typeof ActorProposalSchema>
 export const ActorDecisionsSchema = z.object({
   proposals: z.array(ActorProposalSchema).default([])
 })
-export type ActorDecisions = z.infer<typeof ActorDecisionsSchema>
-
 export const NarratorResultSchema = z.object({
   title: z.string().default(''),
   summary: z.string().default(''),
   narrative: z.string().default(''),
   importance: Importance.optional()
 })
-export type NarratorResult = z.infer<typeof NarratorResultSchema>
 
 // ---------- IPC 通用信封 ----------
-export const IpcOkSchema = z.object({ ok: z.literal(true), data: z.unknown().optional() })
-export const IpcErrSchema = z.object({ ok: z.literal(false), error: z.string() })
 export type IpcResult<T = unknown> = { ok: true; data?: T } | { ok: false; error: string }
